@@ -16,6 +16,7 @@ from app.api.auth import router as auth_router
 from app.api.instagram import router as instagram_router
 from app.api.creator import router as creator_router
 from app.api.audits import router as audits_router
+from app.api.memory import router as memory_router
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.db.session import Session, engine
@@ -91,3 +92,4 @@ app.include_router(auth_router, prefix="/api/v1")
 app.include_router(instagram_router, prefix="/api/v1")
 app.include_router(creator_router, prefix="/api/v1")
 app.include_router(audits_router, prefix="/api/v1")
+app.include_router(memory_router, prefix="/api/v1")
