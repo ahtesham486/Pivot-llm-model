@@ -1,0 +1,1 @@
+The previous response did not validate. Return the complete corrected JSON object matching the supplied schema exactly, including required fields, enum values and array sizes. No markdown fences or extra fields. Preserve evidence and do not invent missing facts.
