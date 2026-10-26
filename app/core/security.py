@@ -12,16 +12,29 @@ passwords = PasswordHasher()
 
 
 def token(subject: str, kind: str, seconds: int, jti: str | None = None):
-    return jwt.encode({"sub": subject, "type": kind, "exp": now() + timedelta(seconds=seconds),
-                       "iat": now(), "jti": jti or uid(), "iss": "creator-audit"},
-                      get_settings().app_secret_key.get_secret_value(), algorithm="HS256")
+    return jwt.encode(
+        {
+            "sub": subject,
+            "type": kind,
+            "exp": now() + timedelta(seconds=seconds),
+            "iat": now(),
+            "jti": jti or uid(),
+            "iss": "creator-audit",
+        },
+        get_settings().app_secret_key.get_secret_value(),
+        algorithm="HS256",
+    )
 
 
 def decode(value: str, kind: str):
     try:
-        claims = jwt.decode(value, get_settings().app_secret_key.get_secret_value(),
-                            algorithms=["HS256"], issuer="creator-audit",
-                            options={"require": ["sub", "exp", "iat", "jti", "type"]})
+        claims = jwt.decode(
+            value,
+            get_settings().app_secret_key.get_secret_value(),
+            algorithms=["HS256"],
+            issuer="creator-audit",
+            options={"require": ["sub", "exp", "iat", "jti", "type"]},
+        )
         if claims["type"] != kind:
             raise ValueError()
         return claims

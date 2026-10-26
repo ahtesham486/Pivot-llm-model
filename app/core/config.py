@@ -25,14 +25,14 @@ class Settings(BaseSettings):
     apify_include_downloaded_video: bool = False
     apify_memory_mb: int = 1024
     apify_timeout_seconds: int = 180
-    apify_max_results: int = Field(30, ge=1, le=100)
-    apify_max_charge_usd: float = Field(2.0, gt=0)
+    apify_max_results: int = Field(default=30, ge=1, le=100)
+    apify_max_charge_usd: float = Field(default=2.0, gt=0)
     scrape_cache_ttl_seconds: int = 86400
-    max_influencers: int = Field(3, ge=1, le=3)
-    max_reels_per_influencer: int = Field(10, ge=1, le=10)
+    max_influencers: int = Field(default=3, ge=1, le=3)
+    max_reels_per_influencer: int = Field(default=10, ge=1, le=10)
     daily_audit_limit: int = 3
     daily_job_limit: int = 12
-    deep_dive_count: int = Field(3, ge=1, le=3)
+    deep_dive_count: int = Field(default=3, ge=1, le=3)
     influencer_suggestions_enabled: bool = False
     openrouter_api_key: SecretStr = SecretStr("")
     model_analysis: str = "nvidia/nemotron-3-ultra-550b-a55b:free"

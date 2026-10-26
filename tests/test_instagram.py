@@ -14,9 +14,23 @@ from app.services.instagram import InstagramService
 
 @respx.mock
 async def test_exchange_and_professional_profile():
-    respx.post("https://api.instagram.com/oauth/access_token").mock(return_value=httpx.Response(200, json={"access_token": "short"}))
-    respx.get("https://graph.instagram.com/access_token").mock(return_value=httpx.Response(200, json={"access_token": "long", "expires_in": 5184000}))
-    route = respx.get("https://graph.instagram.com/me").mock(return_value=httpx.Response(200, json={"user_id": "42", "username": "creator", "account_type": "BUSINESS", "profile_picture_url": "https://cdn/expired"}))
+    respx.post("https://api.instagram.com/oauth/access_token").mock(
+        return_value=httpx.Response(200, json={"access_token": "short"})
+    )
+    respx.get("https://graph.instagram.com/access_token").mock(
+        return_value=httpx.Response(200, json={"access_token": "long", "expires_in": 5184000})
+    )
+    route = respx.get("https://graph.instagram.com/me").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "user_id": "42",
+                "username": "creator",
+                "account_type": "BUSINESS",
+                "profile_picture_url": "https://cdn/expired",
+            },
+        )
+    )
     service = InstagramService()
     assert (await service.exchange("code"))["access_token"] == "long"
     assert "profile_picture_url" not in await service.profile("long")
@@ -28,7 +42,10 @@ async def test_exchange_and_professional_profile():
 def test_signed_request(monkeypatch):
     monkeypatch.setenv("META_APP_SECRET", "test-secret")
     get_settings.cache_clear()
-    encode = lambda b: base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+    def encode(b):
+        return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
     payload = encode(json.dumps({"algorithm": "HMAC-SHA256", "user_id": "42"}).encode())
     signature = encode(hmac.new(b"test-secret", payload.encode(), hashlib.sha256).digest())
     assert InstagramService().signed_request(signature + "." + payload) == "42"

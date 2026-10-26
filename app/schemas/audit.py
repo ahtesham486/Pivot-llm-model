@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class StrictModel(BaseModel):
@@ -54,6 +54,27 @@ class ContentPiece(StrictModel):
     estimated_duration_seconds: int = Field(gt=0, le=600)
     difficulty: Literal["easy", "medium", "hard"]
     references: list[str] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def script_timing(self):
+        if (
+            self.script[0].role != "hook"
+            or self.script[0].start_seconds != 0
+            or self.script[0].end_seconds != 3
+        ):
+            raise ValueError("Script must begin with a 0–3 second hook")
+        previous_end = 0
+        for beat in self.script:
+            if beat.end_seconds <= beat.start_seconds or beat.start_seconds < previous_end:
+                raise ValueError("Script beats must be chronological and non-overlapping")
+            previous_end = beat.end_seconds
+        if previous_end > self.estimated_duration_seconds:
+            raise ValueError("Script exceeds estimated duration")
+        if not {"hook", "body", "payoff", "cta"}.issubset({beat.role for beat in self.script}):
+            raise ValueError("Script requires hook, body, payoff and CTA")
+        if {group.size for group in self.hashtags} != {"big", "mid", "niche"}:
+            raise ValueError("Include big, mid and niche hashtag groups")
+        return self
 
 
 class Scores(StrictModel):
@@ -114,7 +135,9 @@ class Recommendations(StrictModel):
 
 class MemoryFact(StrictModel):
     fact_key: str = Field(max_length=200)
-    kind: Literal["profile_fact", "preference", "performance_insight", "content_history", "feedback", "goal"]
+    kind: Literal[
+        "profile_fact", "preference", "performance_insight", "content_history", "feedback", "goal"
+    ]
     content: str = Field(max_length=2000)
     importance: int = Field(ge=1, le=5)
 

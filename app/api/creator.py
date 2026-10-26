@@ -5,8 +5,16 @@ from app.api.deps import DB, CurrentUser, owned
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.models.entities import AuditRun, Influencer, Questionnaire
-from app.schemas.inputs import DeepDiveInput, HandleInput, JobAccepted, QuestionnaireInput, ReelsInput, RunView
-from app.services.queue import create_job, dispatch
+from app.schemas.inputs import (
+    DeepDiveInput,
+    HandleInput,
+    JobAccepted,
+    QuestionnaireInput,
+    ReelsInput,
+    RunView,
+)
+from app.schemas.responses import JobResponse
+from app.services.queue import create_job, safe_dispatch
 
 router = APIRouter()
 
@@ -20,9 +28,16 @@ async def questionnaire_schema():
     schema = QuestionnaireInput.model_json_schema()
     questions = []
     for key, value in schema["properties"].items():
-        questions.append({"id": key, "label": value.get("title", key), "type": value.get("type", "object"),
-                          "options": value.get("enum", value.get("items", {}).get("enum", [])),
-                          "required": key in schema.get("required", []), "schema": value})
+        questions.append(
+            {
+                "id": key,
+                "label": value.get("title", key),
+                "type": value.get("type", "object"),
+                "options": value.get("enum", value.get("items", {}).get("enum", [])),
+                "required": key in schema.get("required", []),
+                "schema": value,
+            }
+        )
     return {"questions": questions, "json_schema": schema}
 
 
@@ -34,19 +49,33 @@ async def get_questionnaire(user: CurrentUser, db: DB):
 
 @router.put("/questionnaire", tags=["Questionnaire"])
 async def put_questionnaire(body: QuestionnaireInput, user: CurrentUser, db: DB, request: Request):
-    # Queue first so quota rejection cannot leave a partially accepted update.
-    job = await create_job(db, request.app.state.redis, user.id, "memory", {"questionnaire": body.model_dump(), "source": "questionnaire"})
+    # Commit the questionnaire and its memory outbox job atomically.
+    job = await create_job(
+        db,
+        request.app.state.redis,
+        user.id,
+        "memory",
+        {"questionnaire": body.model_dump(), "source": "questionnaire"},
+        commit=False,
+    )
     item = await db.scalar(select(Questionnaire).where(Questionnaire.user_id == user.id))
     if item:
         item.data = body.model_dump()
     else:
         db.add(Questionnaire(user_id=user.id, data=body.model_dump()))
-    waiting = (await db.scalars(select(AuditRun).where(AuditRun.user_id == user.id, AuditRun.status == "waiting_questionnaire"))).all()
+    waiting = (
+        await db.scalars(
+            select(AuditRun).where(
+                AuditRun.user_id == user.id, AuditRun.status == "waiting_questionnaire"
+            )
+        )
+    ).all()
     for run in waiting:
         run.status = "queued"
     await db.commit()
+    await safe_dispatch(request.app.state.redis, job)
     for run in waiting:
-        await dispatch(request.app.state.redis, run)
+        await safe_dispatch(request.app.state.redis, run)
     return {"data": body.model_dump(), "memory_job_id": job.id}
 
 
@@ -58,7 +87,15 @@ async def influencers(user: CurrentUser, db: DB):
 
 @router.post("/influencers", response_model=JobAccepted, status_code=202, tags=["Influencers"])
 async def add_influencer(body: HandleInput, user: CurrentUser, db: DB, request: Request):
-    return accepted(await create_job(db, request.app.state.redis, user.id, "influencer_add", {"username": body.username.lower()}))
+    return accepted(
+        await create_job(
+            db,
+            request.app.state.redis,
+            user.id,
+            "influencer_add",
+            {"username": body.username.lower()},
+        )
+    )
 
 
 @router.delete("/influencers/{influencer_id}", status_code=204, tags=["Influencers"])
@@ -67,17 +104,28 @@ async def delete_influencer(influencer_id: str, user: CurrentUser, db: DB):
     await db.commit()
 
 
-@router.post("/influencers/suggest", response_model=JobAccepted, status_code=202, tags=["Influencers"])
+@router.post(
+    "/influencers/suggest", response_model=JobAccepted, status_code=202, tags=["Influencers"]
+)
 async def suggest(user: CurrentUser, db: DB, request: Request):
     if not get_settings().influencer_suggestions_enabled:
         raise AppError("FEATURE_DISABLED", "Influencer suggestions are disabled", 404)
     return accepted(await create_job(db, request.app.state.redis, user.id, "suggest"))
 
 
-@router.post("/influencers/{influencer_id}/analyze", response_model=JobAccepted, status_code=202, tags=["Influencers"])
+@router.post(
+    "/influencers/{influencer_id}/analyze",
+    response_model=JobAccepted,
+    status_code=202,
+    tags=["Influencers"],
+)
 async def analyze_influencer(influencer_id: str, user: CurrentUser, db: DB, request: Request):
     item = await owned(db, Influencer, influencer_id, user.id)
-    return accepted(await create_job(db, request.app.state.redis, user.id, "influencer", {"influencer_id": item.id}))
+    return accepted(
+        await create_job(
+            db, request.app.state.redis, user.id, "influencer", {"influencer_id": item.id}
+        )
+    )
 
 
 @router.post("/analysis/profile", response_model=JobAccepted, status_code=202, tags=["Analysis"])
@@ -87,20 +135,27 @@ async def profile(user: CurrentUser, db: DB, request: Request):
 
 @router.post("/analysis/reels", response_model=JobAccepted, status_code=202, tags=["Analysis"])
 async def reels(body: ReelsInput, user: CurrentUser, db: DB, request: Request):
-    return accepted(await create_job(db, request.app.state.redis, user.id, "reels", body.model_dump()))
+    return accepted(
+        await create_job(db, request.app.state.redis, user.id, "reels", body.model_dump())
+    )
 
 
-@router.get("/analysis/{job_id}", tags=["Analysis"])
+@router.get("/analysis/{job_id}", response_model=JobResponse, tags=["Analysis"])
 async def job_status(job_id: str, user: CurrentUser, db: DB):
     run = await owned(db, AuditRun, job_id, user.id)
-    return {**RunView.model_validate(run).model_dump(), "result": run.context.get("result") if run.status == "completed" else None}
+    return {
+        **RunView.model_validate(run).model_dump(),
+        "result": run.context.get("result") if run.status == "completed" else None,
+    }
 
 
 @router.post("/deep-dive", response_model=JobAccepted, status_code=202, tags=["Deep dive"])
 async def deep_dive(body: DeepDiveInput, user: CurrentUser, db: DB, request: Request):
-    return accepted(await create_job(db, request.app.state.redis, user.id, "deep_dive", body.model_dump()))
+    return accepted(
+        await create_job(db, request.app.state.redis, user.id, "deep_dive", body.model_dump())
+    )
 
 
-@router.get("/deep-dive/{job_id}", tags=["Deep dive"])
+@router.get("/deep-dive/{job_id}", response_model=JobResponse, tags=["Deep dive"])
 async def get_deep_dive(job_id: str, user: CurrentUser, db: DB):
     return await job_status(job_id, user, db)

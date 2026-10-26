@@ -17,20 +17,30 @@ bearer = HTTPBearer(auto_error=False)
 
 async def quota(redis, key: str, limit: int, seconds: int):
     # Atomic increment + expiry; a crash cannot leave an immortal counter.
-    count = await redis.eval("local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; return n", 1, key, seconds)
+    count = await redis.eval(
+        "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; return n",
+        1,
+        key,
+        seconds,
+    )
     if count > limit:
         raise AppError("RATE_LIMITED", "Request limit reached; try again later", 429)
 
 
-async def get_current_user(request: Request, db: DB,
-                           credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
+async def get_current_user(
+    request: Request,
+    db: DB,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+):
     if not credentials:
         raise AppError("AUTH_REQUIRED", "Bearer access token required", 401)
     claims = decode(credentials.credentials, "access")
     user = await db.get(User, claims["sub"])
     if not user:
         raise AppError("AUTH_REQUIRED", "User no longer exists", 401)
-    await quota(request.app.state.redis, f"rate:{user.id}", get_settings().rate_limit_per_minute, 60)
+    await quota(
+        request.app.state.redis, f"rate:{user.id}", get_settings().rate_limit_per_minute, 60
+    )
     return user
 
 

@@ -59,27 +59,48 @@ class ProfileNormalized(BaseModel):
 
 
 def normalize_profile(item):
-    return ProfileNormalized(username=item.get("username", ""), name=item.get("fullName") or item.get("name") or "",
-                             biography=item.get("biography") or "", followers=item.get("followersCount", item.get("followers_count")),
-                             following=item.get("followsCount", item.get("follows_count")),
-                             media_count=item.get("postsCount", item.get("media_count")),
-                             external_url=item.get("externalUrl"), is_private=bool(item.get("private", False)))
+    return ProfileNormalized(
+        username=item.get("username", ""),
+        name=item.get("fullName") or item.get("name") or "",
+        biography=item.get("biography") or "",
+        followers=item.get("followersCount", item.get("followers_count")),
+        following=item.get("followsCount", item.get("follows_count")),
+        media_count=item.get("postsCount", item.get("media_count")),
+        external_url=item.get("externalUrl"),
+        is_private=bool(item.get("private", False)),
+    )
 
 
 def normalize_reel(item):
     shortcode = item.get("shortCode") or item.get("shortcode")
     if not shortcode:
         raise ValueError("Missing reel shortcode")
-    names = lambda values: [v.get("username", "") if isinstance(v, dict) else str(v) for v in (values or [])]
+
+    def names(values):
+        return [v.get("username", "") if isinstance(v, dict) else str(v) for v in (values or [])]
+
     return ReelNormalized(
-        shortcode=shortcode, url=f"https://www.instagram.com/reel/{shortcode}/",
-        product_type=item.get("productType"), caption=item.get("caption") or "",
-        hashtags=item.get("hashtags") or [], mentions=item.get("mentions") or [],
-        likes_count=item.get("likesCount"), comments_count=item.get("commentsCount"),
-        play_count=item.get("videoPlayCount"), view_count=item.get("videoViewCount"),
-        duration=item.get("videoDuration"), timestamp=item.get("timestamp"),
-        is_pinned=bool(item.get("isPinned")), music=item.get("musicInfo"),
-        tagged_users=names(item.get("taggedUsers")), coauthors=names(item.get("coauthorProducers")),
-        paid_partnership=bool(item.get("paidPartnership")), transcript=item.get("transcript"),
-        first_comment=item.get("firstComment"), latest_comments=[Comment(text=c.get("text") or "", likes_count=c.get("likesCount")) for c in (item.get("latestComments") or [])[:10]],
+        shortcode=shortcode,
+        url=f"https://www.instagram.com/reel/{shortcode}/",
+        product_type=item.get("productType"),
+        caption=item.get("caption") or "",
+        hashtags=item.get("hashtags") or [],
+        mentions=item.get("mentions") or [],
+        likes_count=item.get("likesCount"),
+        comments_count=item.get("commentsCount"),
+        play_count=item.get("videoPlayCount"),
+        view_count=item.get("videoViewCount"),
+        duration=item.get("videoDuration"),
+        timestamp=item.get("timestamp"),
+        is_pinned=bool(item.get("isPinned")),
+        music=item.get("musicInfo"),
+        tagged_users=names(item.get("taggedUsers")),
+        coauthors=names(item.get("coauthorProducers")),
+        paid_partnership=bool(item.get("paidPartnership")),
+        transcript=item.get("transcript"),
+        first_comment=item.get("firstComment"),
+        latest_comments=[
+            Comment(text=c.get("text") or "", likes_count=c.get("likesCount"))
+            for c in (item.get("latestComments") or [])[:10]
+        ],
     )

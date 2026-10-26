@@ -56,6 +56,9 @@ class InstagramAccount(Owned, Base):
 
 class ProfileSnapshot(Owned, Base):
     __tablename__ = "profile_snapshots"
+    run_id: Mapped[str | None] = mapped_column(
+        ForeignKey("audit_runs.id", ondelete="CASCADE"), unique=True
+    )
     data: Mapped[dict] = mapped_column(J)
 
 
@@ -93,7 +96,9 @@ class AuditRun(Owned, Base):
 
 class AuditResult(Owned, Base):
     __tablename__ = "audit_results"
-    run_id: Mapped[str] = mapped_column(ForeignKey("audit_runs.id", ondelete="CASCADE"), unique=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("audit_runs.id", ondelete="CASCADE"), unique=True
+    )
     data: Mapped[dict] = mapped_column(J)
 
 
@@ -132,7 +137,9 @@ class UserSummary(Owned, Base):
 
 class PerformanceSnapshot(Owned, Base):
     __tablename__ = "performance_snapshots"
-    run_id: Mapped[str] = mapped_column(ForeignKey("audit_runs.id", ondelete="CASCADE"), unique=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("audit_runs.id", ondelete="CASCADE"), unique=True
+    )
     data: Mapped[dict] = mapped_column(J)
 
 

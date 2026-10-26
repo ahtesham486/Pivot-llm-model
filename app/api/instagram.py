@@ -16,7 +16,11 @@ router = APIRouter(prefix="/instagram", tags=["Instagram"])
 
 @router.get("/connect")
 async def connect(user: CurrentUser, request: Request):
-    return {"authorization_url": await InstagramService().authorization_url(user.id, request.app.state.redis)}
+    return {
+        "authorization_url": await InstagramService().authorization_url(
+            user.id, request.app.state.redis
+        )
+    }
 
 
 @router.get("/callback")
@@ -40,8 +44,11 @@ async def callback(request: Request, db: DB, state: str = "", code: str = "", er
 @router.get("/account")
 async def account(user: CurrentUser, db: DB):
     item = await db.scalar(select(InstagramAccount).where(InstagramAccount.user_id == user.id))
-    return {"connected": bool(item), "profile": item.profile if item else None,
-            "expires_at": item.expires_at if item else None}
+    return {
+        "connected": bool(item),
+        "profile": item.profile if item else None,
+        "expires_at": item.expires_at if item else None,
+    }
 
 
 @router.delete("/disconnect", status_code=204)
@@ -57,8 +64,10 @@ async def meta_delete(signed_request, db):
     confirmation = DeletionRequest(id=uid())
     db.add(confirmation)
     await db.commit()
-    return {"confirmation_code": confirmation.id,
-            "url": f"{get_settings().public_api_url}/api/v1/instagram/data-deletion/status/{confirmation.id}"}
+    return {
+        "confirmation_code": confirmation.id,
+        "url": f"{get_settings().public_api_url}/api/v1/instagram/data-deletion/status/{confirmation.id}",
+    }
 
 
 @router.post("/deauthorize")

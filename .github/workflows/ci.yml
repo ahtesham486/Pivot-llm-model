@@ -3,6 +3,23 @@ on: [push, pull_request]
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: audit
+          POSTGRES_PASSWORD: audit
+          POSTGRES_DB: audit
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U audit" --health-interval 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql+asyncpg://audit:audit@localhost:5432/audit
+      TEST_DATABASE_URL: postgresql+asyncpg://audit:audit@localhost:5432/audit
+      REDIS_URL: redis://localhost:6379/0
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -10,4 +27,7 @@ jobs:
       - run: pip install -e '.[dev]'
       - run: ruff check .
       - run: mypy app
+      - run: alembic upgrade head
+      - run: alembic check
       - run: pytest -q
+      - run: python -m scripts.export_openapi && git diff --exit-code openapi.json

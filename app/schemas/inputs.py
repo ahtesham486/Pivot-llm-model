@@ -21,7 +21,9 @@ class QuestionnaireInput(Input):
     sub_niche: str = Field(default="", max_length=200, title="Sub-niche")
     category: str = Field(min_length=1, max_length=200, title="Creator category")
     target_audience: Audience = Field(title="Target audience")
-    goals: list[Literal["followers", "leads", "sales", "brand_deals"]] = Field(min_length=1, max_length=4, title="Your goals")
+    goals: list[Literal["followers", "leads", "sales", "brand_deals"]] = Field(
+        min_length=1, max_length=4, title="Your goals"
+    )
     monetization_status: str = Field(max_length=500, title="How you earn from content")
     posts_per_week: int = Field(ge=1, le=50, title="Posting capacity per week")
     tone: str = Field(min_length=1, max_length=500, title="Tone and personality")
@@ -29,8 +31,12 @@ class QuestionnaireInput(Input):
     disliked_content: str = Field(default="", max_length=1000, title="Content you dislike")
     competitors: list[str] = Field(default_factory=list, max_length=10, title="Competitors")
     products_services: str = Field(default="", max_length=2000, title="Products or services")
-    cta_preference: Literal["follow", "DM", "link", "WhatsApp", "other"] = Field(title="Preferred call to action")
-    output_language: Literal["auto", "Urdu", "Roman Urdu", "Arabic", "English", "mixed"] = Field(default="auto", title="Audit language")
+    cta_preference: Literal["follow", "DM", "link", "WhatsApp", "other"] = Field(
+        title="Preferred call to action"
+    )
+    output_language: Literal["auto", "Urdu", "Roman Urdu", "Arabic", "English", "mixed"] = Field(
+        default="auto", title="Audit language"
+    )
 
 
 class HandleInput(Input):
@@ -72,7 +78,11 @@ class FeedbackInput(Input):
         if value is None:
             return None
         parsed = urlparse(value)
-        if parsed.scheme != "https" or parsed.hostname not in {"instagram.com", "www.instagram.com"} or not re.fullmatch(r"/reel/[A-Za-z0-9_-]+/?", parsed.path):
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname not in {"instagram.com", "www.instagram.com"}
+            or not re.fullmatch(r"/reel/[A-Za-z0-9_-]+/?", parsed.path)
+        ):
             raise ValueError("Use a public HTTPS Instagram reel URL")
         return "https://www.instagram.com" + parsed.path.rstrip("/") + "/"
 
