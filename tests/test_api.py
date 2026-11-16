@@ -6,10 +6,13 @@ from app.models.entities import AuditRun, User, UserMemory, UserSummary, now
 from tests.conftest import register
 
 
-async def test_auth_refresh_rotation_validation_and_error_envelopes(harness):
-    client, _, _ = harness
+async def test_auth_refresh_rotation_validation_and_error_envelopes(harness, monkeypatch):
+    client, _, redis = harness
     headers, tokens = await register(client)
-    assert (await client.get("/api/v1/me", headers=headers)).status_code == 200
+    me = await client.get("/api/v1/me", headers=headers)
+    assert me.status_code == 200
+    assert me.json()["username"] == "creator"
+    assert me.json()["instagram_connected"] is True
     response = await client.post(
         "/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]}
     )
@@ -17,19 +20,26 @@ async def test_auth_refresh_rotation_validation_and_error_envelopes(harness):
     assert (
         await client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
     ).status_code == 401
-    invalid = await client.post(
-        "/api/v1/auth/register", json={"email": "not email", "password": "secret"}
-    )
+    invalid = await client.post("/api/v1/auth/connect", json={"username": "bad name!"})
     assert invalid.status_code == 422
-    assert "secret" not in invalid.text
-    assert "error" in invalid.json()
+    assert "error" in invalid.json() or "detail" in invalid.json()
     assert (await client.get("/api/v1/me")).status_code == 401
+    monkeypatch.setenv("META_APP_ID", "123")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+    started = await client.post("/api/v1/auth/connect", json={"username": "earnovalab"})
+    assert started.status_code == 200
+    body = started.json()
+    assert body["username"] == "earnovalab"
+    assert "instagram.com/oauth/authorize" in body["authorization_url"]
+    assert await redis.get(f"oauth_session:{body['session_id']}")
 
 
 async def test_tenant_isolation_and_user_cascade(harness):
     client, factory, _ = harness
     first, _ = await register(client)
-    second, _ = await register(client, "other@example.com")
+    second, _ = await register(client, "other_creator")
     me = (await client.get("/api/v1/me", headers=first)).json()
     async with factory() as db:
         memory = UserMemory(

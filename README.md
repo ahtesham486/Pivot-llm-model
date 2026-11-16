@@ -1,6 +1,8 @@
+> Engine expansion in progress: [current API mapping](docs/ENGINE-API.md), [all 144 roadmap contracts and remaining work](docs/FEATURE-TRACEABILITY.md), and [Postman templates](postman/Pivot-Engine.postman_collection.json). This repository is not yet certified as a complete 144-feature production engine.
+
 # Instagram Creator Audit backend
 
-Async FastAPI REST API for Instagram Login, public creator/influencer analysis, a seven-step audit, three structured ready-to-shoot ideas, and per-user memory. Redis handles ARQ jobs, rate limits, OAuth nonces and distributed locks; PostgreSQL holds durable state and normalized scrape caches. No frontend is included.
+Async FastAPI REST API for Instagram Login, public creator/influencer analysis, a seven-step audit, three structured ready-to-shoot ideas, and per-user memory. Redis handles ARQ jobs, rate limits, OAuth nonces and distributed locks; PostgreSQL holds durable state and normalized scrape caches. The local Flutter frontend is in the separate `frontend/` checkout; see [local web setup](docs/FRONTEND-LOCAL-SETUP.md) for the Stage 0–3 and Daily 3 integration.
 
 ## Quick start
 

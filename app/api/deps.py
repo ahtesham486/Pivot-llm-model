@@ -38,9 +38,19 @@ async def get_current_user(
     user = await db.get(User, claims["sub"])
     if not user:
         raise AppError("AUTH_REQUIRED", "User no longer exists", 401)
-    await quota(
-        request.app.state.redis, f"rate:{user.id}", get_settings().rate_limit_per_minute, 60
-    )
+    key = request.headers.get("Idempotency-Key")
+    if key is not None and not 8 <= len(key) <= 100:
+        raise AppError("IDEMPOTENCY_KEY_INVALID", "Use an 8 to 100 character request key", 422)
+    db.info["request_idempotency_key"] = key
+    # Reads must stay cheap for the SPA. Only count mutating traffic toward the
+    # per-minute quota so dashboard/edit refreshes cannot lock the creator out.
+    if request.method.upper() not in {"GET", "HEAD", "OPTIONS"}:
+        await quota(
+            request.app.state.redis,
+            f"rate:{user.id}",
+            get_settings().rate_limit_per_minute,
+            60,
+        )
     return user
 
 

@@ -44,7 +44,7 @@ async def test_migrated_postgres_vector_and_real_arq(monkeypatch):
             )
             from uuid import uuid4
 
-            user = User(email=f"infra-{uuid4()}@example.com", password_hash="test-only")
+            user = User(username=f"infra_{uuid4().hex[:12]}")
             db.add(user)
             await db.commit()
             user_id = user.id
@@ -64,7 +64,7 @@ async def test_migrated_postgres_vector_and_real_arq(monkeypatch):
             llm.embed.return_value = [1.0] + [0.0] * 1535
             memory = await MemoryService(db, user.id, llm).retrieve("cooking")
             assert memory["facts"][0]["content"] == "Teach cooking"
-            run = await create_job(db, redis, user.id, "recommendations", {"question": "test"})
+            run = await create_job(db, redis, user.id, "memory", {"question": "test"})
             run_id = run.id
         worker = Worker(
             functions=[run_step], redis_pool=redis, burst=True, handle_signals=False, keep_result=0

@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -10,54 +11,102 @@ class Settings(BaseSettings):
     environment: str = "development"
     database_url: str = "postgresql+asyncpg://audit:audit@localhost:5432/audit"
     redis_url: str = "redis://localhost:6379/0"
-    frontend_url: str = "http://localhost:3000"
+    frontend_url: str = "http://127.0.0.1:3000"
     public_api_url: str = "http://localhost:8000"
     fernet_key: SecretStr = SecretStr("")
     meta_app_id: str = ""
     meta_app_secret: SecretStr = SecretStr("")
     meta_redirect_uri: str = "http://localhost:8000/api/v1/instagram/callback"
+    meta_force_reauth: bool = True
+    meta_messages_enabled: bool = False
     meta_insights_enabled: bool = False
+    meta_comments_enabled: bool = False
+    apify_comment_actor: str = "apify/instagram-comment-scraper"
+    comment_collection_limit: int = Field(default=1000, ge=400, le=5000)
+    allow_code_only_oauth: bool = False
+    admin_api_key: SecretStr = SecretStr("")
+    engine_upload_root: str = ".local/uploads"
+    engine_max_upload_mb: int = Field(default=100, ge=1, le=500)
+    max_json_body_bytes: int = Field(default=1048576, ge=1024, le=16777216)
+    transcription_api_url: str = ""
+    transcription_api_key: SecretStr = SecretStr("")
+    transcription_model: str = ""
+    transcription_provider: Literal["local", "openrouter"] = "local"
+    local_speech_model: str = "small"
+    local_speech_cache: str = ".local/models"
+    local_speech_threads: int = Field(default=2, ge=1, le=16)
+    transcription_max_seconds: int = Field(default=600, ge=1, le=3600)
+    ffmpeg_path: str = "ffmpeg"
+    pdf_font_path: str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    pdf_fallback_font_path: str = "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf"
+    meta_publish_enabled: bool = False
+    publishing_media_hosts: str = ""
+    # Operational capture window; this is not a performance qualification threshold.
+    outcome_capture_grace_hours: int | None = Field(default=24, ge=1, le=168)
+    metric_refresh_enabled: bool = True
     meta_webhook_verify_token: SecretStr = SecretStr("")
     apify_token: SecretStr = SecretStr("")
     apify_profile_actor: str = "apify/instagram-scraper"
     apify_reel_actor: str = "apify/instagram-reel-scraper"
     apify_include_transcript: bool = True
+    apify_include_shares_count: bool = False  # Apify paid/Starter feature
     apify_include_downloaded_video: bool = False
-    apify_memory_mb: int = 1024
-    apify_timeout_seconds: int = 180
-    apify_max_results: int = Field(default=30, ge=1, le=100)
-    apify_max_charge_usd: float = Field(default=2.0, gt=0)
+    apify_memory_mb: int = Field(default=8192, ge=128, le=32768)
+    apify_timeout_seconds: int = 360
+    apify_max_results: int = Field(default=50, ge=1, le=100)
+    apify_max_charge_usd: float = Field(default=5.0, gt=0)
     scrape_cache_ttl_seconds: int = 86400
+    # Linked analysis (profile/reels/influencers/deep-dive/audit) reuses prior step
+    # results this many days. History and user memory are never deleted by this TTL.
+    analysis_reuse_days: int = Field(default=7, ge=1, le=90)
     max_influencers: int = Field(default=3, ge=1, le=3)
     max_reels_per_influencer: int = Field(default=10, ge=1, le=10)
     daily_audit_limit: int = 3
-    daily_job_limit: int = 12
+    # Local/demo default is generous so analysis + Daily 3 + AI rewrite can finish.
+    daily_job_limit: int = 200
+    daily_metric_job_limit: int = Field(default=24, ge=1, le=1000)
+    daily_regeneration_limit: int = Field(default=50, ge=1, le=1000)
     deep_dive_count: int = Field(default=3, ge=1, le=3)
     influencer_suggestions_enabled: bool = False
     openrouter_api_key: SecretStr = SecretStr("")
-    model_analysis: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
-    model_audit: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
-    model_memory: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
+    # Prefer fast free models for demo latency; fall back when a free pool is busy.
+    model_analysis: str = "nvidia/nemotron-3.5-super-vl:free"
+    model_audit: str = "nvidia/nemotron-3.5-super-vl:free"
+    model_memory: str = "nvidia/nemotron-3.5-super-vl:free"
+    llm_structured_outputs: bool = True
     model_embedding: str = "openai/text-embedding-3-small"
     embeddings_enabled: bool = False
     embedding_dimensions: int = 1536
     memory_top_k: int = 12
-    llm_timeout_seconds: int = 120
-    llm_max_tokens: int = 12000
-    llm_reasoning_enabled: bool = True
-    rate_limit_per_minute: int = 60
+    llm_timeout_seconds: int = 180
+    llm_max_tokens: int = 8000
+    # Reasoning doubles latency/tokens on free pools and causes intermittent timeouts.
+    llm_reasoning_enabled: bool = False
+    # Comma-separated OpenRouter model IDs tried after the primary model fails.
+    llm_model_fallbacks: str = "openrouter/free"
+    # Truncate reel transcripts before LLM to avoid 80k+ token free-tier failures.
+    llm_transcript_max_chars: int = Field(default=1600, ge=400, le=8000)
+    rate_limit_per_minute: int = 300
     access_token_minutes: int = 15
     refresh_token_days: int = 30
 
+    @property
+    def llm_fallback_list(self) -> list[str]:
+        return [p.strip() for p in self.llm_model_fallbacks.split(",") if p.strip()]
+
     @model_validator(mode="after")
     def secure_production(self):
+        if self.apify_memory_mb & (self.apify_memory_mb - 1):
+            raise ValueError("APIFY_MEMORY_MB must be a power of two (128 through 32768)")
         if self.environment == "production":
+            if self.allow_code_only_oauth:
+                raise ValueError("Code-only OAuth is forbidden in production")
             secret = self.app_secret_key.get_secret_value()
             if len(secret) < 32 or secret.startswith("development-"):
                 raise ValueError("Set a random APP_SECRET_KEY with at least 32 characters")
             if not self.fernet_key.get_secret_value():
                 raise ValueError("FERNET_KEY is required in production")
-            if not self.frontend_url.startswith("https://"):
+            if self.frontend_url and not self.frontend_url.startswith("https://"):
                 raise ValueError("Production FRONTEND_URL must use HTTPS")
         if self.embedding_dimensions != 1536:
             raise ValueError("Vector migration requires 1536 dimensions")

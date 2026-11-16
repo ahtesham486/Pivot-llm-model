@@ -33,8 +33,9 @@ class Owned(Identity):
 
 class User(Identity, Base):
     __tablename__ = "users"
-    email: Mapped[str] = mapped_column(String(320), unique=True)
-    password_hash: Mapped[str] = mapped_column(Text)
+    username: Mapped[str] = mapped_column(String(100), unique=True, index=True)
+    email: Mapped[str | None] = mapped_column(String(320), unique=True, nullable=True)
+    password_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class RefreshToken(Owned, Base):
@@ -124,7 +125,7 @@ class UserMemory(Owned, Base):
     content: Mapped[str] = mapped_column(Text)
     source: Mapped[str] = mapped_column(String(200))
     importance: Mapped[int] = mapped_column(Integer, default=3)
-    embedding: Mapped[list | None] = mapped_column(JSON().with_variant(Vector(1536), "postgresql"))
+    embedding: Mapped[list | None] = mapped_column(Vector(1536).with_variant(JSON(), "sqlite"))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     superseded_by: Mapped[str | None] = mapped_column(String(36))
 

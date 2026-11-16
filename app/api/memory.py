@@ -50,7 +50,7 @@ async def update_memory(
     memory_id: str, body: MemoryPatch, user: CurrentUser, db: DB, request: Request
 ):
     async with request.app.state.redis.lock(
-        f"worker:user:{user.id}", timeout=30, blocking_timeout=2
+        f"api:user:{user.id}", timeout=30, blocking_timeout=5
     ):
         item = await owned(db, UserMemory, memory_id, user.id)
         item.content, item.importance, item.source = body.content, body.importance, "user_edit"
@@ -63,7 +63,7 @@ async def update_memory(
 @router.delete("/memory/{memory_id}", status_code=204)
 async def delete_memory(memory_id: str, user: CurrentUser, db: DB, request: Request):
     async with request.app.state.redis.lock(
-        f"worker:user:{user.id}", timeout=30, blocking_timeout=2
+        f"api:user:{user.id}", timeout=30, blocking_timeout=5
     ):
         await db.delete(await owned(db, UserMemory, memory_id, user.id))
         await db.commit()

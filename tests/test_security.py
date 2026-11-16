@@ -16,6 +16,83 @@ from tests.conftest import register
 from tests.test_pipeline import seed
 
 
+async def test_oauth_callback_without_frontend(harness, monkeypatch):
+    client, factory, redis = harness
+    monkeypatch.setenv("FRONTEND_URL", "")
+    monkeypatch.setenv("META_APP_ID", "123")
+    get_settings.cache_clear()
+    from urllib.parse import parse_qs, urlparse
+
+    from app.models.entities import User
+
+    started = await client.post("/api/v1/auth/connect", json={"username": "earnovalab"})
+    session_id = started.json()["session_id"]
+    state = parse_qs(urlparse(started.json()["authorization_url"]).query)["state"][0]
+
+    async def fake_login(db, code, claimed=None, claimed_username=None):
+        user = User(username=claimed or claimed_username or "earnovalab")
+        db.add(user)
+        await db.flush()
+        account = InstagramAccount(user_id=user.id)
+        InstagramService()._store_account(
+            account,
+            {"user_id": "ig-callback", "username": user.username, "account_type": "BUSINESS"},
+            "test-token",
+            3600,
+        )
+        db.add(account)
+        await db.commit()
+        await db.refresh(user)
+        return user
+
+    monkeypatch.setattr(
+        "app.api.instagram.InstagramService.login_or_register", AsyncMock(side_effect=fake_login)
+    )
+    response = await client.get(
+        "/api/v1/instagram/callback", params={"code": "test", "state": state}
+    )
+    assert response.status_code == 200
+    assert "Instagram connected" in response.text
+    assert session_id in response.text
+    claimed = await client.get(f"/api/v1/auth/session/{session_id}")
+    assert claimed.status_code == 200
+    assert claimed.json()["access_token"]
+    assert (await client.get(f"/api/v1/auth/session/{session_id}")).status_code == 404
+    replay = await client.get("/api/v1/instagram/callback", params={"code": "test", "state": state})
+    assert replay.status_code == 400
+
+
+async def test_meta_embed_callback_without_state(harness, monkeypatch):
+    client, _, _ = harness
+    monkeypatch.setenv("FRONTEND_URL", "")
+    monkeypatch.setenv("ALLOW_CODE_ONLY_OAUTH", "true")
+    get_settings.cache_clear()
+
+    async def fake_login(db, code, claimed=None, claimed_username=None):
+        user = User(username="earnovalab")
+        db.add(user)
+        await db.flush()
+        account = InstagramAccount(user_id=user.id)
+        InstagramService()._store_account(
+            account,
+            {"user_id": "ig-embed", "username": user.username, "account_type": "BUSINESS"},
+            "test-token",
+            3600,
+        )
+        db.add(account)
+        await db.commit()
+        await db.refresh(user)
+        return user
+
+    monkeypatch.setattr(
+        "app.api.instagram.InstagramService.login_or_register", AsyncMock(side_effect=fake_login)
+    )
+    response = await client.get("/api/v1/instagram/callback", params={"code": "embed-code"})
+    assert response.status_code == 200
+    assert "Instagram connected" in response.text
+    assert "Session ID" in response.text
+
+
 async def test_oauth_state_single_use_and_wrong_token_type(harness, monkeypatch):
     _, _, redis = harness
     monkeypatch.setenv("META_APP_ID", "123")
@@ -34,7 +111,8 @@ async def test_oauth_state_single_use_and_wrong_token_type(harness, monkeypatch)
         await service.consume_state(token("user", "access", 600), redis)
 
 
-async def test_meta_deletion_clears_derived_data(harness, monkeypatch):
+@pytest.mark.parametrize("multipart", [False, True])
+async def test_meta_deletion_clears_derived_data(harness, monkeypatch, multipart):
     client, factory, _ = harness
     headers, _ = await register(client)
     await seed(factory)
@@ -69,7 +147,9 @@ async def test_meta_deletion_clears_derived_data(harness, monkeypatch):
         .rstrip("=")
     )
     response = await client.post(
-        "/api/v1/instagram/data-deletion", data={"signed_request": signature + "." + payload}
+        "/api/v1/instagram/data-deletion",
+        data={"signed_request": signature + "." + payload} if not multipart else None,
+        files={"signed_request": (None, signature + "." + payload)} if multipart else None,
     )
     assert response.status_code == 200
     code = response.json()["confirmation_code"]

@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -24,3 +24,7 @@ class AuditResponse(BaseModel):
 
 class JobResponse(RunView):
     result: dict[str, Any] | None
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok", "ready"]

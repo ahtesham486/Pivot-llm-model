@@ -1,3 +1,5 @@
+from datetime import UTC, datetime, timedelta
+
 from sqlalchemy import select
 
 from app.core.config import get_settings
@@ -5,6 +7,7 @@ from app.core.errors import AppError, ScrapeError
 from app.core.security import cipher
 from app.models.entities import (
     AuditResult,
+    AuditRun,
     ContentIdea,
     Influencer,
     InstagramAccount,
@@ -13,11 +16,18 @@ from app.models.entities import (
     Questionnaire,
     Reel,
     User,
+    now,
 )
-from app.schemas.audit import Analysis, Audit, ContentPiece, DeepDive, Recommendations
+from app.schemas.audit import (
+    Analysis,
+    Audit,
+    ContentIdeasBundle,
+    DeepDive,
+)
 from app.schemas.normalized import normalize_profile
 from app.services.apify import ApifyService
 from app.services.instagram import InstagramService
+from app.services.leaders import select_leader_handles, selected_leaders
 from app.services.llm import LLMClient
 from app.services.metrics import metrics, profile_metrics
 
@@ -26,31 +36,273 @@ class Pipeline:
     def __init__(self, db, redis, run):
         self.db, self.redis, self.run = db, redis, run
         self.s = get_settings()
-        self.scraper = ApifyService(db, run.user_id, redis)
+        self.scraper = ApifyService(db, run.user_id, redis, run_id=run.id)
         self.llm = LLMClient(db, run.user_id, run.id)
 
-    async def save_reels(self, reels, owner_type):
+    async def save_reels(self, reels, owner_type, leader_username=None):
+        identity = await self.db.scalar(
+            select(InstagramAccount).where(InstagramAccount.user_id == self.run.user_id)
+        )
         for reel in reels:
+            payload = reel.model_dump(mode="json") if hasattr(reel, "model_dump") else dict(reel)
+            if identity:
+                payload.update(account_id=identity.id, provider_user_id=identity.ig_user_id)
+            if leader_username:
+                payload["leader_username"] = leader_username
+            shortcode = payload["shortcode"]
             existing = await self.db.scalar(
-                select(Reel).where(
-                    Reel.user_id == self.run.user_id, Reel.shortcode == reel.shortcode
-                )
+                select(Reel).where(Reel.user_id == self.run.user_id, Reel.shortcode == shortcode)
             )
             if existing:
-                existing.data = reel.model_dump(mode="json")
+                # Never wipe a stored transcript with a later null/empty scrape.
+                prior = existing.data or {}
+                if prior.get("transcript") and not payload.get("transcript"):
+                    payload = {**payload, "transcript": prior["transcript"]}
+                existing.data = payload
+                existing.owner_type = "self" if existing.owner_type == "self" else owner_type
             else:
                 self.db.add(
                     Reel(
                         user_id=self.run.user_id,
-                        shortcode=reel.shortcode,
+                        shortcode=shortcode,
                         owner_type=owner_type,
-                        data=reel.model_dump(mode="json"),
+                        data=payload,
                     )
                 )
         await self.db.commit()
 
+    def _reuse_cutoff(self):
+        return now() - timedelta(days=self.s.analysis_reuse_days)
+
+    def _reuse_window_label(self) -> str:
+        days = self.s.analysis_reuse_days
+        return f"last {days} day" + ("" if days == 1 else "s")
+
+    def _is_fresh(self, ts: datetime | None) -> bool:
+        if ts is None:
+            return False
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=UTC)
+        return ts >= self._reuse_cutoff()
+
+    async def _prior_context(
+        self, step: str, *, prefer_kinds: list[str] | None = None
+    ) -> dict | None:
+        if step == "REELS_ANALYSIS":
+            from app.services.ingestion import IngestionService
+
+            account = await self.db.scalar(
+                select(InstagramAccount).where(InstagramAccount.user_id == self.run.user_id)
+            )
+            if account:
+                context = await IngestionService(self.db, self.run.user_id).analysis_context()
+                if context["counts"]["observed"]:
+                    return context if context["reels"] else None
+        # Same-run earlier steps are always available (audit pipeline wiring).
+        if self.run.context.get(step):
+            return self.run.context[step]
+        if bool(self.run.context.get("force_refresh")):
+            return None
+        cutoff = self._reuse_cutoff()
+        rows = (
+            await self.db.scalars(
+                select(AuditRun)
+                .where(
+                    AuditRun.user_id == self.run.user_id,
+                    AuditRun.id != self.run.id,
+                    AuditRun.status == "completed",
+                    AuditRun.updated_at >= cutoff,
+                )
+                .order_by(AuditRun.updated_at.desc())
+                .limit(40)
+            )
+        ).all()
+        preferred = prefer_kinds or []
+        active_handles = (
+            {
+                row.username
+                for row in (await self.db.scalars(selected_leaders(self.run.user_id))).all()
+            }
+            if step == "INFLUENCERS"
+            else None
+        )
+        candidates: list[tuple[int, dict]] = []
+        identity = await self.db.scalar(
+            select(InstagramAccount).where(InstagramAccount.user_id == self.run.user_id)
+        )
+        for row in rows:
+            scope = (row.context or {}).get("foundation_snapshot", {})
+            if identity and (scope.get("account_id"), scope.get("provider_user_id")) != (
+                identity.id,
+                identity.ig_user_id,
+            ):
+                continue
+            payload = (row.context or {}).get(step)
+            if not payload:
+                continue
+            if active_handles is not None:
+                payload_handles = {
+                    (item.get("profile") or {}).get("username")
+                    for item in payload.get("influencers", [])
+                }
+                if payload_handles != active_handles:
+                    continue
+            rank = 0
+            if preferred and row.kind in preferred:
+                rank += 100
+            if step == "REELS_ANALYSIS":
+                reels = payload.get("reels") or []
+                with_tx = sum(1 for r in reels if r.get("transcript"))
+                rank += with_tx * 2 + len(reels)
+            candidates.append((rank, payload))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+
+    async def _reels_from_db(self, owner_type: str, *, fresh_only: bool = True) -> list[dict]:
+        rows = (
+            await self.db.scalars(
+                select(Reel).where(Reel.user_id == self.run.user_id, Reel.owner_type == owner_type)
+            )
+        ).all()
+        cutoff = self._reuse_cutoff() if fresh_only else None
+        selections = (
+            (
+                await self.db.scalars(
+                    select(Influencer).where(Influencer.user_id == self.run.user_id)
+                )
+            ).all()
+            if owner_type == "influencer"
+            else []
+        )
+        explicit_selection = any("_pivot_active" in row.profile for row in selections)
+        active_handles = {
+            row.username for row in selections if row.profile.get("_pivot_active", True)
+        }
+        reels = []
+        identity = await self.db.scalar(
+            select(InstagramAccount).where(InstagramAccount.user_id == self.run.user_id)
+        )
+        for row in rows:
+            if identity and (row.data.get("account_id"), row.data.get("provider_user_id")) != (
+                identity.id,
+                identity.ig_user_id,
+            ):
+                continue
+            if explicit_selection and row.data.get("leader_username") not in active_handles:
+                continue
+            if not row.data:
+                continue
+            acquired = (
+                datetime.fromisoformat(row.data["acquired_at"])
+                if row.data.get("acquired_at")
+                else row.created_at
+            )
+            if cutoff is not None and not self._is_fresh(acquired):
+                continue
+            reels.append(dict(row.data))
+        reels.sort(key=lambda r: r.get("timestamp") or "", reverse=True)
+        return reels
+
+    async def _merge_stored_transcripts(self, reels: list[dict]) -> list[dict]:
+        if not reels:
+            return reels
+        codes = [r["shortcode"] for r in reels if r.get("shortcode")]
+        rows = (
+            await self.db.scalars(
+                select(Reel).where(Reel.user_id == self.run.user_id, Reel.shortcode.in_(codes))
+            )
+        ).all()
+        by_code = {
+            row.shortcode: (row.data or {}).get("transcript")
+            for row in rows
+            if (row.data or {}).get("transcript")
+        }
+        return [
+            {**r, "transcript": r.get("transcript") or by_code.get(r.get("shortcode"))}
+            for r in reels
+        ]
+
     async def execute(self, step):
+        from app.services.entitlements import require_feature
+
+        action = self.run.context.get("action", "")
+        feature = (
+            "planner"
+            if action.startswith("planner_")
+            else "pre_post"
+            if action in {"pre_post", "pre_post_upload"}
+            else "daily3"
+            if action == "daily3"
+            else "brand_outreach"
+            if action.startswith("brand_")
+            else "creator"
+        )
+        await require_feature(self.db, self.run.user_id, feature)
         return await getattr(self, step.lower())()
+
+    async def analyze(self, data):
+        from app.services.analysis_validation import lock_analysis
+        from app.services.learning import learning_state, recommendation_context
+
+        data = {
+            **data,
+            "qualified_pattern_context": recommendation_context(
+                await learning_state(self.db, self.run.user_id)
+            ),
+        }
+
+        reels = data.get("reels") or []
+        if len(reels) > 10:
+            # Bound response size. Each accessible Reel is interpreted once;
+            # aggregated findings remain observations, not qualified learning.
+            analyses = []
+            for offset in range(0, len(reels), 10):
+                part = {**data, "reels": reels[offset : offset + 10]}
+                analyses.append(
+                    lock_analysis(await self.llm.generate("analysis", part, Analysis), part)
+                )
+            merged = analyses[0].model_dump()
+            merged["reel_breakdowns"] = [
+                item.model_dump() for analysis in analyses for item in analysis.reel_breakdowns
+            ]
+            for field in [
+                "themes",
+                "hook_patterns",
+                "formats",
+                "strengths",
+                "weaknesses",
+                "recommendations",
+            ]:
+                unique = {}
+                for analysis in analyses:
+                    for item in getattr(analysis, field):
+                        unique[(item.text, tuple(item.evidence))] = item.model_dump()
+                merged[field] = list(unique.values())
+            merged["limitations"] = list(
+                dict.fromkeys(note for analysis in analyses for note in analysis.limitations)
+            )
+            languages = {a.detected_language for a in analyses if a.detected_language != "unknown"}
+            merged["detected_language"] = (
+                next(iter(languages))
+                if len(languages) == 1
+                else "mixed"
+                if languages
+                else "unknown"
+            )
+            return lock_analysis(Analysis.model_validate(merged), data)
+        return lock_analysis(await self.llm.generate("analysis", data, Analysis), data)
+
+    async def _store_profile_snapshot(self, result: dict):
+        snapshot = await self.db.scalar(
+            select(ProfileSnapshot).where(ProfileSnapshot.run_id == self.run.id)
+        )
+        if snapshot:
+            snapshot.data = result
+        else:
+            self.db.add(ProfileSnapshot(user_id=self.run.user_id, run_id=self.run.id, data=result))
+        await self.db.commit()
 
     async def profile(self):
         account = await self.db.scalar(
@@ -58,6 +310,13 @@ class Pipeline:
         )
         if not account:
             raise AppError("IG_DISCONNECTED", "Instagram account is disconnected", 422)
+        prior = await self._prior_context("PROFILE", prefer_kinds=["profile", "reels", "audit"])
+        if prior and prior.get("profile"):
+            await self._store_profile_snapshot(prior)
+            return prior, [
+                f"Reused profile analysis from the {self._reuse_window_label()}; "
+                "skipped Graph/Apify refresh."
+            ]
         raw = await InstagramService().profile(
             cipher().decrypt(account.encrypted_token.encode()).decode()
         )
@@ -69,57 +328,217 @@ class Pipeline:
         except ScrapeError:
             warnings.append("Profile enrichment unavailable; Graph API profile used.")
         result = {"profile": profile.model_dump(mode="json"), "metrics": profile_metrics(profile)}
-        account.profile = raw
-        snapshot = await self.db.scalar(
-            select(ProfileSnapshot).where(ProfileSnapshot.run_id == self.run.id)
+        account.profile = {**account.profile, **raw, "_observed_at": now().isoformat()}
+        from app.models.engine import EngineEvent
+        from app.services.operations import finite_nonnegative
+
+        followers = raw.get("followers_count")
+        existing_counter = await self.db.scalar(
+            select(EngineEvent.id).where(
+                EngineEvent.user_id == self.run.user_id,
+                EngineEvent.event_key == f"native-followers:{self.run.id}",
+            )
         )
-        if snapshot:
-            snapshot.data = result
-        else:
-            self.db.add(ProfileSnapshot(user_id=self.run.user_id, run_id=self.run.id, data=result))
-        await self.db.commit()
+        if finite_nonnegative(followers) and not existing_counter:
+            stamp = now()
+            self.db.add(
+                EngineEvent(
+                    user_id=self.run.user_id,
+                    event_key=f"native-followers:{self.run.id}",
+                    kind="native_follower_observation",
+                    subject_id=account.id,
+                    data={
+                        "value": followers,
+                        "observed_at": stamp.isoformat(),
+                        "account_id": account.id,
+                        "provider_user_id": account.ig_user_id,
+                        "provenance": "meta",
+                        "scope": "account_follower_stock_not_post_follows",
+                    },
+                )
+            )
+        await self._store_profile_snapshot(result)
         return result, warnings
+
+    def _transcript_of(self, reel) -> str | None:
+        if hasattr(reel, "transcript") and not isinstance(reel, dict):
+            return reel.transcript
+        return (reel or {}).get("transcript") if isinstance(reel, dict) else None
+
+    def _transcript_warnings(self, reels, label: str) -> list[str]:
+        if not reels:
+            return []
+        missing = sum(1 for r in reels if not self._transcript_of(r))
+        if missing == 0:
+            return []
+        if missing == len(reels):
+            return [
+                f"{label}: Apify returned no transcripts for {missing}/{len(reels)} reels; "
+                "analysis used captions only. Confirm APIFY_INCLUDE_TRANSCRIPT=true and Apify billing."
+            ]
+        return [
+            f"{label}: transcripts missing for {missing}/{len(reels)} reels; those were caption-only."
+        ]
 
     async def reels_analysis(self):
         profile = self.run.context["PROFILE"]["profile"]
+        warnings: list[str] = []
+        force = bool(self.run.context.get("force_refresh"))
+        if not force:
+            prior = await self._prior_context("REELS_ANALYSIS", prefer_kinds=["reels", "audit"])
+            if prior and prior.get("reels"):
+                reels = await self._merge_stored_transcripts(list(prior["reels"]))
+                data = {**prior, "reels": reels}
+                await self.save_reels(reels, "self")
+                warnings.append(
+                    f"Reused reels analysis from the {self._reuse_window_label()}; "
+                    "skipped Apify re-scrape and repeat reel LLM."
+                )
+                warnings.extend(self._transcript_warnings(reels, "Creator reels"))
+                if not data.get("analysis") and reels:
+                    data["analysis"] = (await self.analyze(data)).model_dump()
+                return data, warnings
+
         reels = await self.scraper.get_recent_reels(
-            profile["username"], self.run.context.get("limit", 10)
+            profile["username"],
+            self.run.context.get("limit", 50),
+            with_transcripts=True,
         )
         await self.save_reels(reels, "self")
         computed = metrics(reels, profile.get("followers"))
         data = {"reels": [r.model_dump(mode="json") for r in reels], "metrics": computed}
-        data["analysis"] = (await self.llm.generate("analysis", data, Analysis)).model_dump()
-        return data, ["No recent public reels found."] if not reels else []
+        warnings = self._transcript_warnings(reels, "Creator reels")
+        if not reels:
+            warnings.append("No recent public reels found.")
+        else:
+            data["analysis"] = (await self.analyze(data)).model_dump()
+        return data, warnings
 
     async def influencers(self):
-        query = select(Influencer).where(Influencer.user_id == self.run.user_id)
+        query = selected_leaders(self.run.user_id)
         if self.run.context.get("influencer_id"):
             query = query.where(Influencer.id == self.run.context["influencer_id"])
         influencers = (await self.db.scalars(query.limit(self.s.max_influencers))).all()
-        result, warnings = [], []
+        result, warnings, failures = [], [], []
+        needed = {item.username for item in influencers}
+        force = bool(self.run.context.get("force_refresh"))
+        if not force and needed:
+            prior = await self._prior_context("INFLUENCERS", prefer_kinds=["influencer", "audit"])
+            prior_rows = (prior or {}).get("influencers") or []
+            by_user = {
+                (row.get("profile") or {}).get("username"): row
+                for row in prior_rows
+                if (row.get("profile") or {}).get("username")
+            }
+            if needed.issubset(by_user):
+                for username in needed:
+                    row = dict(by_user[username])
+                    row["reels"] = await self._merge_stored_transcripts(
+                        list(row.get("reels") or [])
+                    )
+                    await self.save_reels(row["reels"], "influencer", username)
+                    warnings.extend(self._transcript_warnings(row["reels"], f"@{username}"))
+                    result.append(row)
+                data = {
+                    "influencers": result,
+                    "creator": self.run.context.get("REELS_ANALYSIS", {}),
+                }
+                warnings.insert(
+                    0,
+                    f"Reused influencer analysis from the {self._reuse_window_label()}; "
+                    "skipped Apify re-scrape.",
+                )
+                if result and not (prior or {}).get("comparison"):
+                    data["comparison"] = (await self.analyze(data)).model_dump()
+                elif prior and prior.get("comparison"):
+                    data["comparison"] = prior["comparison"]
+                return data, warnings
+
+        async def _scrape_one(item):
+            # Apify cache writes use this pipeline's AsyncSession. Never share it
+            # across concurrent tasks; provider-only concurrency belongs in adapters.
+            profile = await self.scraper.get_profile(item.username)
+            reels = await self.scraper.get_recent_reels(
+                item.username, self.s.max_reels_per_influencer, with_transcripts=True
+            )
+            return item.username, profile, reels
+
+        # Scrape each saved influencer concurrently (profile + reels in parallel).
+        scraped = []
         for item in influencers:
             try:
-                profile = await self.scraper.get_profile(item.username)
-                reels = await self.scraper.get_recent_reels(
-                    item.username, self.s.max_reels_per_influencer
-                )
-                await self.save_reels(reels, "influencer")
-                result.append(
+                scraped.append(await _scrape_one(item))
+            except Exception as exc:
+                scraped.append(exc)
+        for item, outcome in zip(influencers, scraped):
+            if isinstance(outcome, Exception):
+                failures.append(
                     {
-                        "profile": profile.model_dump(),
-                        "reels": [r.model_dump(mode="json") for r in reels],
-                        "metrics": metrics(reels, profile.followers),
+                        "influencer_id": item.id,
+                        "error": outcome.code
+                        if isinstance(outcome, AppError)
+                        else "PROVIDER_FAILURE",
+                        "details": outcome.details if isinstance(outcome, AppError) else {},
                     }
                 )
-            except ScrapeError:
-                warnings.append(f"Influencer @{item.username} unavailable; skipped.")
-        data = {"influencers": result, "creator": self.run.context.get("REELS_ANALYSIS", {})}
+                message = outcome.message if isinstance(outcome, ScrapeError) else "scrape failed"
+                warnings.append(f"Influencer @{item.username} unavailable; skipped. ({message})")
+                continue
+            username, profile, reels = outcome
+            await self.save_reels(reels, "influencer", username)
+            warnings.extend(self._transcript_warnings(reels, f"@{username}"))
+            result.append(
+                {
+                    "profile": profile.model_dump(),
+                    "reels": [r.model_dump(mode="json") for r in reels],
+                    "metrics": metrics(reels, profile.followers),
+                }
+            )
+        data = {
+            "influencers": result,
+            "creator": self.run.context.get("REELS_ANALYSIS", {}),
+            "failures": failures,
+        }
+        if not influencers:
+            warnings.append("No saved influencers to analyze.")
+        elif not result:
+            message = "Could not scrape reels for any saved influencer. Check Apify token/limits and retry."
+            if self.run.kind == "influencer":
+                raise AppError("INFLUENCER_SCRAPE_FAILED", message, 502, warnings=warnings)
+            warnings.append(message)
         if result:
-            data["comparison"] = (await self.llm.generate("analysis", data, Analysis)).model_dump()
+            data["comparison"] = (await self.analyze(data)).model_dump()
         return data, warnings
 
     async def deep_dive(self):
-        own = self.run.context.get("REELS_ANALYSIS", {}).get("reels", [])
+        warnings: list[str] = []
+        had_reels_in_run = bool((self.run.context or {}).get("REELS_ANALYSIS"))
+        prior_reels = await self._prior_context("REELS_ANALYSIS", prefer_kinds=["reels", "audit"])
+        if prior_reels and prior_reels.get("reels"):
+            own = list(prior_reels["reels"])
+            self.run.context = {**self.run.context, "REELS_ANALYSIS": prior_reels}
+            if not had_reels_in_run:
+                warnings.append(
+                    f"Reused reels analysis from the {self._reuse_window_label()}; "
+                    "skipped full re-scrape of the creator feed."
+                )
+        else:
+            own = await self._reels_from_db("self", fresh_only=True)
+            if own:
+                warnings.append(
+                    f"Reused saved creator reels from the {self._reuse_window_label()}; "
+                    "skipped full reels analysis scrape."
+                )
+            else:
+                raise AppError(
+                    "PREREQUISITES_MISSING",
+                    f"Run POST /analysis/reels first (or within the last "
+                    f"{self.s.analysis_reuse_days} days); deep-dive reuses that data.",
+                    422,
+                    missing=["reels"],
+                )
+
+        own = await self._merge_stored_transcripts(own)
         selected = self.run.context.get("reel_shortcodes", [])
         if selected:
             if not set(selected).issubset({r["shortcode"] for r in own}):
@@ -128,8 +547,14 @@ class Pipeline:
                 )
             own = [r for r in own if r["shortcode"] in selected]
         own = own[: self.run.context.get("count", self.s.deep_dive_count)]
+
+        prior_influencers = await self._prior_context(
+            "INFLUENCERS", prefer_kinds=["influencer", "audit"]
+        )
+        if prior_influencers:
+            self.run.context = {**self.run.context, "INFLUENCERS": prior_influencers}
         others = []
-        for influencer in self.run.context.get("INFLUENCERS", {}).get("influencers", []):
+        for influencer in (prior_influencers or {}).get("influencers", []):
             candidates = influencer.get("reels", [])
             candidates = sorted(
                 candidates,
@@ -144,34 +569,119 @@ class Pipeline:
                 reverse=True,
             )
             others.extend(candidates[:2])
-        inputs, warnings = own + others, []
-        try:
-            enriched = await self.scraper.get_reel_transcripts([r["shortcode"] for r in inputs])
-            transcripts = {r.shortcode: r.transcript for r in enriched}
-        except ScrapeError:
-            transcripts = {}
-            warnings.append("Transcript provider unavailable; caption-only analysis.")
+        if not others:
+            influencer_reels = await self._reels_from_db("influencer", fresh_only=True)
+            others = influencer_reels[:2]
+        others = await self._merge_stored_transcripts(others)
+
+        inputs = own + others
+        missing = [r["shortcode"] for r in inputs if not r.get("transcript")]
+        transcripts: dict[str, str] = {}
+        if missing:
+            try:
+                enriched = await self.scraper.get_reel_transcripts(missing)
+                transcripts = {r.shortcode: r.transcript for r in enriched if r.transcript}
+                if transcripts:
+                    warnings.append(
+                        f"Fetched transcripts for {len(transcripts)}/{len(missing)} reels still missing speech text."
+                    )
+                elif missing:
+                    warnings.append(
+                        f"Caption-only for {len(missing)} reel(s): Apify returned no speech transcript "
+                        "(common for music/text overlays). Analysis continues from captions."
+                    )
+            except ScrapeError as exc:
+                warnings.append(
+                    f"Caption-only deep dive; transcript provider unavailable. ({exc.message})"
+                )
         inputs = [
             {**r, "transcript": transcripts.get(r["shortcode"]) or r.get("transcript")}
             for r in inputs
         ]
         own_codes = {r["shortcode"] for r in own}
-        from app.schemas.normalized import ReelNormalized
+
+        def _persistable(reel: dict) -> dict:
+            # Keep already-normalized dicts; only fill url if a prior row omitted it.
+            if reel.get("url") or not reel.get("shortcode"):
+                return reel
+            return {
+                **reel,
+                "url": f"https://www.instagram.com/reel/{reel['shortcode']}/",
+            }
 
         await self.save_reels(
-            [ReelNormalized.model_validate(r) for r in inputs if r["shortcode"] in own_codes],
+            [_persistable(r) for r in inputs if r["shortcode"] in own_codes],
             "self",
         )
         await self.save_reels(
-            [ReelNormalized.model_validate(r) for r in inputs if r["shortcode"] not in own_codes],
+            [_persistable(r) for r in inputs if r["shortcode"] not in own_codes],
             "influencer",
         )
-        if any(not r.get("transcript") for r in inputs):
+
+        # Reuse prior deep-dive LLM output for the same shortcodes — no repeat spend.
+        target_codes = [r["shortcode"] for r in inputs]
+        prior_dive = await self._prior_context("DEEP_DIVE", prefer_kinds=["deep_dive", "audit"])
+        prior_items = {
+            item.get("shortcode"): item
+            for item in ((prior_dive or {}).get("analysis") or {}).get("reels", [])
+            if item.get("shortcode")
+        }
+        reused = [prior_items[code] for code in target_codes if code in prior_items]
+        need_llm = [r for r in inputs if r["shortcode"] not in prior_items]
+        if reused and not need_llm:
             warnings.append(
-                "Some transcripts are unavailable; timing and visual pacing cannot be verified."
+                f"Reused deep dive from the {self._reuse_window_label()} for "
+                f"{len(reused)} reel(s); skipped repeat LLM analysis."
             )
-        result = await self.llm.generate("deep_dive", {"reels": inputs}, DeepDive)
-        return {"analysis": result.model_dump(), "reels": inputs}, warnings
+            limitations = list(((prior_dive or {}).get("analysis") or {}).get("limitations") or [])
+            if any(not r.get("transcript") for r in inputs):
+                limitations = list(
+                    dict.fromkeys(
+                        [
+                            *limitations,
+                            "Some reels remain caption-only; timing claims are hypotheses.",
+                        ]
+                    )
+                )
+            return {
+                "analysis": {"reels": reused, "limitations": limitations},
+                "reels": inputs,
+            }, warnings
+
+        llm_inputs = need_llm if reused else inputs
+        result = await self.llm.generate("deep_dive", {"reels": llm_inputs}, DeepDive)
+        merged_items = reused + result.reels
+        # Keep creator order first, then influencer extras.
+        by_code = {
+            item.shortcode if hasattr(item, "shortcode") else item["shortcode"]: item
+            for item in merged_items
+        }
+        ordered = []
+        for code in target_codes:
+            item = by_code.get(code)
+            if item is None:
+                continue
+            ordered.append(item.model_dump() if hasattr(item, "model_dump") else item)
+        limitations = list(result.limitations)
+        if reused:
+            warnings.append(
+                f"Reused deep dive for {len(reused)} reel(s); analyzed {len(need_llm)} new reel(s)."
+            )
+            prior_limits = ((prior_dive or {}).get("analysis") or {}).get("limitations") or []
+            limitations = list(dict.fromkeys([*prior_limits, *limitations]))
+        if any(not r.get("transcript") for r in inputs):
+            limitations = list(
+                dict.fromkeys(
+                    [
+                        *limitations,
+                        "Some reels remain caption-only; timing claims are hypotheses.",
+                    ]
+                )
+            )
+        return {
+            "analysis": {"reels": ordered, "limitations": limitations},
+            "reels": inputs,
+        }, warnings
 
     async def questionnaire(self):
         item = await self.db.scalar(
@@ -232,21 +742,36 @@ class Pipeline:
         )
         if existing:
             return {"id": existing.id, "username": username, "profile": existing.profile}, []
-        profile = await self.scraper.get_profile(username)
         await self.db.scalar(select(User).where(User.id == self.run.user_id).with_for_update())
-        count = len(
-            (
-                await self.db.scalars(
-                    select(Influencer).where(Influencer.user_id == self.run.user_id)
-                )
-            ).all()
-        )
+        count = len((await self.db.scalars(selected_leaders(self.run.user_id))).all())
         if count >= self.s.max_influencers:
             raise AppError("INFLUENCER_LIMIT", "Maximum saved influencers reached", 422)
+        await self.db.commit()
+        profile = await self.scraper.get_profile(username)
         item = Influencer(user_id=self.run.user_id, username=username, profile=profile.model_dump())
         self.db.add(item)
         await self.db.commit()
         return {"id": item.id, "username": username, "profile": item.profile}, []
+
+    async def influencer_select(self):
+        result = await select_leader_handles(
+            self.db, self.run.user_id, self.run.context["usernames"], self.scraper, self.run.id
+        )
+        # Persist a stable continuation: the creator may leave setup while selection runs.
+        from app.services.queue import create_job
+
+        previous_key = self.db.info.get("request_idempotency_key")
+        self.db.info["request_idempotency_key"] = f"leader-bootstrap:{self.run.id}"
+        try:
+            analysis = await create_job(
+                self.db, self.redis, self.run.user_id, "engine", {"action": "bootstrap"}
+            )
+        finally:
+            if previous_key is None:
+                self.db.info.pop("request_idempotency_key", None)
+            else:
+                self.db.info["request_idempotency_key"] = previous_key
+        return {**result, "analysis_job_id": analysis.id}, []
 
     async def suggest(self):
         questionnaire, _ = await self.questionnaire()
@@ -259,48 +784,103 @@ class Pipeline:
         return {"candidates": candidates, "analysis": analysis.model_dump()}, []
 
     async def regenerate(self):
-        from app.api.deps import owned
-        from app.services.memory import MemoryService
+        from app.schemas.engine import IterateInput
+        from app.services.versions import VersionService
 
-        idea = await owned(self.db, ContentIdea, self.run.context["idea_id"], self.run.user_id)
-        original = await self.db.scalar(
-            select(AuditResult).where(AuditResult.run_id == idea.run_id)
+        service = VersionService(self.db, self.run.user_id)
+        _, state = await service.state(self.run.context["idea_id"])
+        result = await service.iterate(
+            self.run.context["idea_id"],
+            IterateInput(
+                expected_version=state.current_version, instruction=self.run.context["instruction"]
+            ),
+            self.llm,
         )
-        questionnaire, _ = await self.questionnaire()
-        memory = await MemoryService(self.db, self.run.user_id, self.llm).retrieve(
-            idea.data["title"]
-        )
-        replacement = await self.llm.generate(
-            "regenerate",
-            {
-                "audit": original.data,
-                "questionnaire": questionnaire,
-                "original_idea": idea.data,
-                "instruction": self.run.context["instruction"],
-            },
-            ContentPiece,
-            memory,
-        )
-        await self.ensure_active()
-        idea.data = replacement.model_dump()
-        updated = dict(original.data)
-        updated["content_ideas"] = list(updated["content_ideas"])
-        updated["content_ideas"][idea.position] = idea.data
-        original.data = updated
         await self.db.commit()
-        return {"id": idea.id, "data": idea.data}, []
+        return result, []
+
+    async def engine(self):
+        from app.services.orchestrator import EngineOrchestrator
+
+        return await EngineOrchestrator(self.db, self.redis, self.run).execute(), []
 
     async def recommendations(self):
+        """Generate 3 full ready-to-shoot content ideas (POST /recommendations)."""
         from app.services.memory import MemoryService
 
+        warnings: list[str] = []
         questionnaire, _ = await self.questionnaire()
+        if not questionnaire:
+            raise AppError(
+                "PREREQUISITES_MISSING",
+                "Complete the questionnaire before generating content ideas",
+                422,
+                missing=["questionnaire"],
+            )
+        profile = await self._prior_context("PROFILE", prefer_kinds=["profile", "reels", "audit"])
+        reels = await self._prior_context("REELS_ANALYSIS", prefer_kinds=["reels", "audit"])
+        if not reels or not reels.get("reels"):
+            raise AppError(
+                "PREREQUISITES_MISSING",
+                f"Run POST /analysis/reels within the last {self.s.analysis_reuse_days} days "
+                "before generating content ideas",
+                422,
+                missing=["reels"],
+            )
+        influencers = await self._prior_context("INFLUENCERS", prefer_kinds=["influencer", "audit"])
+        deep_dive = await self._prior_context("DEEP_DIVE", prefer_kinds=["deep_dive", "audit"])
+        if influencers:
+            warnings.append(f"Using influencer analysis from the {self._reuse_window_label()}.")
+        else:
+            warnings.append(
+                "No recent influencer analysis found; ideas use creator reels + memory only. "
+                "Run influencer analyze for stronger pattern transfer."
+            )
+        if deep_dive:
+            warnings.append(f"Using deep dive from the {self._reuse_window_label()}.")
+        else:
+            warnings.append(
+                "No recent deep dive found; hook/pacing detail may be thinner. "
+                "Run POST /deep-dive after reels for richer scripts."
+            )
+
+        recent_ideas = (
+            await self.db.scalars(
+                select(ContentIdea)
+                .where(ContentIdea.user_id == self.run.user_id)
+                .order_by(ContentIdea.created_at.desc())
+                .limit(12)
+            )
+        ).all()
+        question = self.run.context.get("question") or "Generate 3 ready-to-shoot reels"
         memory = await MemoryService(self.db, self.run.user_id, self.llm).retrieve(
-            self.run.context["question"]
+            questionnaire.get("niche") or question
         )
-        result = await self.llm.generate(
-            "recommendations",
-            {"question": self.run.context["question"], "questionnaire": questionnaire},
-            Recommendations,
-            memory,
-        )
-        return result.model_dump(), []
+        payload = {
+            "question": question,
+            "instruction": question,
+            "PROFILE": profile or {},
+            "REELS_ANALYSIS": reels,
+            "INFLUENCERS": influencers or {},
+            "DEEP_DIVE": deep_dive or {},
+            "QUESTIONNAIRE": questionnaire,
+            "recent_content_ideas": [row.data for row in recent_ideas],
+        }
+        result = await self.llm.generate("recommendations", payload, ContentIdeasBundle, memory)
+        data = result.model_dump(mode="json")
+        await self.ensure_active()
+        saved = []
+        for index, idea in enumerate(data["ideas"]):
+            row = ContentIdea(
+                user_id=self.run.user_id, run_id=self.run.id, position=index, data=idea
+            )
+            self.db.add(row)
+            await self.db.flush()
+            saved.append({"id": row.id, "position": index, "data": idea})
+        await self.db.commit()
+        return {
+            "language": data["language"],
+            "ideas": saved,
+            "idea_ids": [item["id"] for item in saved],
+            "limitations": data.get("limitations") or [],
+        }, warnings

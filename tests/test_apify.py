@@ -48,7 +48,11 @@ async def test_fake_apify_cache_cost_limits_and_normalization(harness):
         assert first[0].likes_count is None
         assert actor.start.call_count == 1
         assert actor.start.call_args.kwargs["max_items"] == 10
-        assert actor.start.call_args.kwargs["max_total_charge_usd"] == 2
+        assert (
+            actor.start.call_args.kwargs["max_total_charge_usd"]
+            == service.settings.apify_max_charge_usd
+        )
+        assert actor.start.call_args.kwargs["run_input"]["includeTranscript"] is True
         cached = await db.scalar(select(ScrapeCache))
         assert "signed" not in str(cached.data)
         with pytest.raises(ScrapeError):
@@ -72,3 +76,56 @@ async def test_private_profile_not_cached(harness):
         with pytest.raises(ScrapeError, match="public"):
             await ApifyService(db, user_id, redis, fake).get_profile("private")
         assert await db.scalar(select(ScrapeCache)) is None
+
+
+async def test_accepted_actor_resumes_after_result_read_failure_without_new_start(harness):
+    client, factory, redis = harness
+    await register(client)
+    actor = Mock(start=AsyncMock(return_value={"id": "durable-run"}))
+    run = Mock(
+        wait_for_finish=AsyncMock(
+            return_value={
+                "status": "SUCCEEDED",
+                "defaultDatasetId": "durable-data",
+                "finishedAt": "2026-11-03T10:00:00Z",
+            }
+        ),
+        abort=AsyncMock(),
+    )
+    dataset = Mock(list_items=AsyncMock(side_effect=RuntimeError("Interrupted result read")))
+    fake = Mock(
+        actor=Mock(return_value=actor),
+        run=Mock(return_value=run),
+        dataset=Mock(return_value=dataset),
+    )
+    async with factory() as db:
+        user_id = await db.scalar(select(User.id))
+        service = ApifyService(db, user_id, redis, fake)
+        with pytest.raises(ScrapeError) as failed:
+            await service.get_recent_reels("creator", 10)
+        assert failed.value.details["retry_safe"]
+        dataset.list_items.side_effect = None
+        dataset.list_items.return_value = SimpleNamespace(
+            items=[{"shortCode": "RECOVERED", "caption": "Real stored result"}]
+        )
+        result = await ApifyService(db, user_id, redis, fake).get_recent_reels("creator", 10)
+        assert result[0].shortcode == "RECOVERED"
+        assert result[0].acquired_at.isoformat() == "2026-11-03T10:00:00+00:00"
+        assert actor.start.await_count == 1
+        run.abort.assert_not_called()
+
+
+async def test_ambiguous_actor_start_is_not_repeated(harness):
+    import httpx
+
+    client, factory, redis = harness
+    await register(client)
+    actor = Mock(start=AsyncMock(side_effect=httpx.ReadTimeout("Ambiguous start")))
+    fake = Mock(actor=Mock(return_value=actor))
+    async with factory() as db:
+        user_id = await db.scalar(select(User.id))
+        with pytest.raises(ScrapeError):
+            await ApifyService(db, user_id, redis, fake).get_recent_reels("creator", 10)
+        with pytest.raises(ScrapeError, match="reconcile"):
+            await ApifyService(db, user_id, redis, fake).get_recent_reels("creator", 10)
+        assert actor.start.await_count == 1

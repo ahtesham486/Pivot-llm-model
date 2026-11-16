@@ -1,10 +1,11 @@
 from datetime import timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.models.entities import AuditRun, InstagramAccount, User, now
+from app.services import foundation_events as _foundation_events  # noqa: F401
 
 STEPS = [
     "PROFILE",
@@ -19,19 +20,87 @@ KIND_STEPS = {
     "audit": STEPS,
     "profile": ["PROFILE"],
     "reels": ["PROFILE", "REELS_ANALYSIS"],
-    "deep_dive": ["PROFILE", "REELS_ANALYSIS", "DEEP_DIVE"],
+    # Reuses saved reels / prior REELS_ANALYSIS — does not re-scrape the full set.
+    "deep_dive": ["DEEP_DIVE"],
     "influencer": ["INFLUENCERS"],
     "influencer_add": ["INFLUENCER_ADD"],
+    "influencer_select": ["INFLUENCER_SELECT"],
     "suggest": ["SUGGEST"],
     "regenerate": ["REGENERATE"],
+    # Three full ContentPiece scripts from prior analysis + memory (no Apify).
     "recommendations": ["RECOMMENDATIONS"],
     "memory": ["MEMORY_UPDATE"],
+    "engine": ["ENGINE"],
 }
 
 
+def admission_feature(action):
+    return (
+        "planner"
+        if action.startswith("planner_")
+        else "pre_post"
+        if action in {"pre_post", "pre_post_upload"}
+        else "daily3"
+        if action == "daily3"
+        else "brand_outreach"
+        if action.startswith("brand_")
+        else "creator"
+    )
+
+
 async def create_job(db, redis, user_id, kind, context=None, *, commit=True):
+    from app.services.entitlements import require_feature
+    from app.services.foundation_controls import active_policy, check_flag, require_processing
+
+    await require_processing(db, user_id)
+    from app.models.engine import EngineRequest
+    from app.services.engine_policy import fingerprint
+
+    request_key = db.info.get("request_idempotency_key")
+    request_digest = fingerprint(context or {})
+
+    action = (context or {}).get("action", "")
+    feature = admission_feature(action)
+    await require_feature(db, user_id, feature)
+    await check_flag(db, feature)
+    platform_policy = await active_policy(db)
+    identity = await db.scalar(select(InstagramAccount).where(InstagramAccount.user_id == user_id))
+    context = {
+        **(context or {}),
+        "_admission_feature": admission_feature(action),
+        "foundation_snapshot": {
+            "engine_version": "stage-zero-v1",
+            "account_id": identity.id if identity else None,
+            "provider_user_id": identity.ig_user_id if identity else None,
+            "platform_policy_version": platform_policy.version if platform_policy else 0,
+            "platform_policy": platform_policy.data if platform_policy else None,
+        },
+    }
     # Row lock serializes daily quota decisions across API processes.
-    await db.scalar(select(User).where(User.id == user_id).with_for_update())
+    if not await db.scalar(select(User).where(User.id == user_id).with_for_update()):
+        raise AppError("AUTH_REQUIRED", "Account no longer exists", 401)
+    operation = f"queue:{kind}:{action}"[:60]
+    if request_key:
+        prior = await db.scalar(
+            select(EngineRequest).where(
+                EngineRequest.user_id == user_id,
+                EngineRequest.operation == operation,
+                EngineRequest.request_key == request_key,
+            )
+        )
+        if prior:
+            if prior.fingerprint != request_digest:
+                raise AppError(
+                    "IDEMPOTENCY_CONFLICT", "Request key already has different input", 409
+                )
+            existing = await db.scalar(
+                select(AuditRun).where(
+                    AuditRun.id == prior.result["job_id"], AuditRun.user_id == user_id
+                )
+            )
+            if not existing:
+                raise AppError("JOB_EXPIRED", "The original job is no longer retained", 410)
+            return existing
     s = get_settings()
     midnight = now().replace(hour=0, minute=0, second=0, microsecond=0)
     query = (
@@ -39,15 +108,41 @@ async def create_job(db, redis, user_id, kind, context=None, *, commit=True):
         .select_from(AuditRun)
         .where(AuditRun.user_id == user_id, AuditRun.created_at >= midnight)
     )
+    ingestion_job = (
+        kind == "engine"
+        and action
+        in {"ingest_content", "instagram_sync", "caption_extract", "content_understanding"}
+        and (context or {}).get("ingestion_admission") is True
+    )
     if kind == "audit":
         count = await db.scalar(query.where(AuditRun.kind == "audit"))
         limit = s.daily_audit_limit
     else:
-        count = await db.scalar(query.where(AuditRun.kind != "audit"))
-        limit = s.daily_job_limit
-    if (count or 0) >= limit:
+        action_column = func.coalesce(AuditRun.context["action"].as_string(), "")
+        planner_rows = and_(AuditRun.kind == "engine", action_column.startswith("planner_"))
+        ingestion_rows = and_(
+            AuditRun.kind == "engine",
+            action_column.in_(
+                ["ingest_content", "instagram_sync", "caption_extract", "content_understanding"]
+            ),
+            AuditRun.context["ingestion_admission"].as_boolean().is_(True),
+        )
+        metric_rows = and_(
+            AuditRun.kind == "engine", action_column.in_(["metrics_sync", "metrics_refresh"])
+        )
+        metric_job = kind == "engine" and action in {"metrics_sync", "metrics_refresh"}
+        count = await db.scalar(
+            query.where(
+                metric_rows
+                if metric_job
+                else and_(AuditRun.kind != "audit", ~planner_rows, ~metric_rows, ~ingestion_rows)
+            )
+        )
+        limit = s.daily_metric_job_limit if metric_job else s.daily_job_limit
+    planner_job = kind == "engine" and (context or {}).get("action", "").startswith("planner_")
+    if not planner_job and not ingestion_job and (count or 0) >= limit:
         raise AppError("DAILY_LIMIT", "Daily job allowance reached", 429)
-    if kind in {"audit", "profile", "reels", "deep_dive"}:
+    if kind in {"audit", "profile", "reels", "deep_dive", "recommendations"}:
         account = await db.scalar(
             select(InstagramAccount).where(InstagramAccount.user_id == user_id)
         )
@@ -66,6 +161,16 @@ async def create_job(db, redis, user_id, kind, context=None, *, commit=True):
     )
     db.add(run)
     await db.flush()
+    if request_key:
+        db.add(
+            EngineRequest(
+                user_id=user_id,
+                operation=operation,
+                request_key=request_key,
+                fingerprint=request_digest,
+                result={"job_id": run.id},
+            )
+        )
     if not commit:
         return run
     await db.commit()
@@ -98,13 +203,100 @@ async def recover_jobs(ctx):
     from app.db.session import Session
 
     async with Session() as db:
-        rows = (
+        # Zombie "running" jobs (worker crash / dead Redis lock) must not sit
+        # forever at 0% — requeue briefly, then fail with a clear code.
+        stuck_cutoff = now() - timedelta(minutes=12)
+        stuck = (
             await db.scalars(
                 select(AuditRun).where(
-                    AuditRun.status.in_(["queued", "running"]),
-                    AuditRun.updated_at < now() - timedelta(seconds=30),
+                    AuditRun.status == "running",
+                    AuditRun.updated_at < stuck_cutoff,
                 )
             )
         ).all()
-        for run in rows:
-            await dispatch(ctx["redis"], run)
+        for run in stuck:
+            steps = dict(run.steps or {})
+            attempts = 0
+            for state in steps.values():
+                if isinstance(state, dict):
+                    attempts = max(attempts, int(state.get("attempts") or 0))
+            if attempts >= 3:
+                run.status = "failed"
+                run.updated_at = now()
+                run.steps = {
+                    name: {
+                        **(state if isinstance(state, dict) else {}),
+                        "status": "failed",
+                        "error": "JOB_STUCK_TIMEOUT",
+                        "error_details": {
+                            "message": "Background work stopped responding. Retry from Dashboard.",
+                        },
+                    }
+                    for name, state in (
+                        steps.items()
+                        if steps
+                        else {"ENGINE": {"status": "failed", "attempts": 3}}.items()
+                    )
+                }
+                if run.context.get("action") in {
+                    "ingest_content",
+                    "caption_extract",
+                    "content_understanding",
+                    "instagram_sync",
+                    "bootstrap",
+                }:
+                    run.warnings = list(
+                        dict.fromkeys(
+                            [
+                                *list(run.warnings or []),
+                                "Analysis stalled and was marked failed so the UI can show an error.",
+                            ]
+                        )
+                    )
+            else:
+                healed = {}
+                for name, state in (
+                    steps.items()
+                    if steps
+                    else {"ENGINE": {"status": "pending", "attempts": 0}}.items()
+                ):
+                    current = state if isinstance(state, dict) else {}
+                    if current.get("status") == "running":
+                        healed[name] = {
+                            **current,
+                            "status": "pending",
+                            "error": "JOB_RECOVERED",
+                        }
+                    else:
+                        healed[name] = current
+                run.steps = healed
+                run.status = "queued"
+                run.updated_at = now()
+            # Drop a stale per-user lock so recovered work can start.
+            try:
+                await ctx["redis"].delete(f"worker:user:{run.user_id}")
+            except Exception:
+                pass
+        if stuck:
+            await db.commit()
+
+        cursor = ""
+        cutoff = now() - timedelta(seconds=30)
+        while True:
+            rows = (
+                await db.scalars(
+                    select(AuditRun)
+                    .where(
+                        AuditRun.status.in_(["queued", "running"]),
+                        AuditRun.updated_at < cutoff,
+                        AuditRun.id > cursor,
+                    )
+                    .order_by(AuditRun.id)
+                    .limit(100)
+                )
+            ).all()
+            if not rows:
+                break
+            for run in rows:
+                await dispatch(ctx["redis"], run)
+            cursor = rows[-1].id

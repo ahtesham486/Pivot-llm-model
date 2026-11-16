@@ -1,10 +1,12 @@
 import asyncio
+import logging
 from datetime import timedelta
 
 import structlog
 from arq import cron
 from arq.connections import RedisSettings
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, or_, select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_settings
 from app.core.errors import AppError
@@ -22,24 +24,93 @@ async def run_step(ctx, run_id, step):
         if not run or run.status in {"cancelled", "completed", "failed"}:
             return
         # Serialize this user's jobs and memory merges across all worker processes.
-        lock = redis.lock(f"worker:user:{run.user_id}", timeout=1800, blocking_timeout=1)
+        # Keep lock TTL above the step timeout (1500s) but short enough that a
+        # crashed worker cannot block the same user for half an hour.
+        lock = redis.lock(f"worker:user:{run.user_id}", timeout=1600, blocking_timeout=1)
         if not await lock.acquire():
             return  # Durable dispatcher retries the pending row.
         try:
             await db.refresh(run, with_for_update=True)
             if run.status in {"cancelled", "completed", "failed"}:
                 return
+            expected = KIND_STEPS.get(run.kind) or []
+            steps = dict(run.steps or {})
+            # Heal corrupted/empty step maps left by interrupted jobs.
+            if expected and (not steps or any(name not in steps for name in expected)):
+                healed = {
+                    name: {
+                        "status": "pending",
+                        "progress": 0,
+                        "attempts": 0,
+                    }
+                    for name in expected
+                }
+                for name, value in steps.items():
+                    if name in healed and isinstance(value, dict):
+                        healed[name] = value
+                # Zombie "running" rows with an empty map cannot progress — fail them.
+                if run.status == "running" and not steps:
+                    run.status, run.updated_at = "failed", now()
+                    run.steps = {
+                        name: {
+                            **healed[name],
+                            "status": "failed",
+                            "error": "CORRUPTED_STEPS",
+                        }
+                        for name in expected
+                    }
+                    await db.commit()
+                    return
+                run.steps = healed
+                await db.commit()
+                await db.refresh(run, with_for_update=True)
             pending = next(
-                (s for s in KIND_STEPS[run.kind] if run.steps[s]["status"] != "completed"), None
+                (
+                    s
+                    for s in KIND_STEPS[run.kind]
+                    if run.steps.get(s, {}).get("status") != "completed"
+                ),
+                None,
             )
             if pending != step:
                 return
             state = dict(run.steps[step])
+            maximum_attempts = 3 + min(3, run.context.get("step_manual_retries", {}).get(step, 0))
+            if state.get("attempts", 0) >= maximum_attempts:
+                run.status, run.updated_at = "failed", now()
+                run.steps = {
+                    **run.steps,
+                    step: {**state, "status": "failed", "error": "JOB_RETRY_LIMIT"},
+                }
+                await db.commit()
+                return
             state.update(status="running", progress=10, attempts=state.get("attempts", 0) + 1)
             run.steps = {**run.steps, step: state}
             run.status, run.updated_at = "running", now()
             await db.commit()
             try:
+                from app.services.foundation_controls import check_flag, require_processing
+
+                await require_processing(db, run.user_id)
+                from app.services.queue import admission_feature
+
+                await check_flag(db, admission_feature(run.context.get("action", "")))
+                await check_flag(db, run.context.get("action") or run.kind)
+                snapshot = run.context.get("foundation_snapshot", {})
+                if snapshot.get("account_id"):
+                    active_account = await db.scalar(
+                        select(InstagramAccount).where(InstagramAccount.user_id == run.user_id)
+                    )
+                    if (
+                        not active_account
+                        or active_account.id != snapshot["account_id"]
+                        or active_account.ig_user_id != snapshot.get("provider_user_id")
+                    ):
+                        raise AppError(
+                            "ACCOUNT_CONTEXT_CHANGED",
+                            "Create a new job for the current connected account",
+                            409,
+                        )
                 result, warnings = await asyncio.wait_for(
                     Pipeline(db, redis, run).execute(step), timeout=1500
                 )
@@ -60,10 +131,22 @@ async def run_step(ctx, run_id, step):
                     else "queued"
                 )
                 calls = (await db.scalars(select(LLMCall).where(LLMCall.run_id == run.id))).all()
+                from app.services.operations import finite_nonnegative
+
                 run.cost_totals = {
-                    "llm_reported_usd": sum(float(c.usage.get("cost") or 0) for c in calls),
-                    "llm_tokens": sum(int(c.usage.get("total_tokens") or 0) for c in calls),
-                    "unpriced_calls": sum(1 for c in calls if c.usage.get("cost") is None),
+                    "llm_reported_usd": sum(
+                        float(c.usage["cost"])
+                        for c in calls
+                        if finite_nonnegative(c.usage.get("cost"))
+                    ),
+                    "llm_tokens": sum(
+                        int(c.usage["total_tokens"])
+                        for c in calls
+                        if finite_nonnegative(c.usage.get("total_tokens"))
+                    ),
+                    "unpriced_calls": sum(
+                        1 for c in calls if not finite_nonnegative(c.usage.get("cost"))
+                    ),
                 }
                 run.updated_at = now()
                 await db.commit()
@@ -71,17 +154,60 @@ async def run_step(ctx, run_id, step):
                     await safe_dispatch(redis, run)
             except Exception as exc:
                 await db.rollback()
+                if isinstance(exc, AppError) and exc.code == "IG_RECONNECT_REQUIRED":
+                    from app.services.ingestion import mark_connection_failure
+
+                    failed_run = await db.get(AuditRun, run_id)
+                    if not failed_run:
+                        return
+                    await mark_connection_failure(db, failed_run.user_id, exc.code)
                 run = await db.get(AuditRun, run_id, populate_existing=True, with_for_update=True)
                 if not run or run.status == "cancelled":
                     return
                 code = exc.code if isinstance(exc, AppError) else "STEP_FAILED"
-                retryable = code in {"STEP_FAILED", "SCRAPE_ERROR", "LLM_UNAVAILABLE"}
+                retryable = code in {
+                    "STEP_FAILED",
+                    "LLM_UNAVAILABLE",
+                    "INFLUENCER_SCRAPE_FAILED",
+                    "ANALYSIS_COVERAGE",
+                }
+                if code == "SCRAPE_ERROR" and isinstance(exc, AppError):
+                    retryable = exc.details.get("retry_safe") is True
                 retry = retryable and state["attempts"] < 3
                 run.steps = {
                     **run.steps,
-                    step: {**state, "status": "pending" if retry else "failed", "error": code},
+                    step: {
+                        **state,
+                        "status": "pending" if retry else "failed",
+                        "error": code,
+                        "error_details": exc.details if isinstance(exc, AppError) else {},
+                    },
                 }
                 run.status, run.updated_at = ("queued" if retry else "failed"), now()
+                if run.context.get("action") in {
+                    "ingest_content",
+                    "caption_extract",
+                    "content_understanding",
+                }:
+                    from app.models.engine import IngestedPost
+
+                    post_id = run.context.get("ingested_post_id") or run.context.get(
+                        "input", {}
+                    ).get("post_id")
+                    post = await db.get(IngestedPost, post_id) if post_id else None
+                    if post and post.user_id == run.user_id:
+                        prefix = (
+                            "understanding"
+                            if run.context.get("action") == "content_understanding"
+                            else "caption_extraction"
+                            if run.context.get("action") == "caption_extract"
+                            else "analysis"
+                        )
+                        post.data = {
+                            **post.data,
+                            prefix + "_state": "pending" if retry else "failed",
+                            prefix + "_error": code,
+                        }
                 await db.commit()
                 structlog.get_logger().warning("step_failed", run_id=run_id, step=step, code=code)
                 if retry:
@@ -93,36 +219,381 @@ async def run_step(ctx, run_id, step):
                         _defer_by=timedelta(seconds=10 * state["attempts"]),
                     )
         finally:
-            await lock.release()
+            try:
+                await lock.release()
+            except Exception:
+                pass
 
 
 async def refresh_instagram_tokens(ctx):
     async with Session() as db:
         accounts = (
             await db.scalars(
-                select(InstagramAccount).where(
+                select(InstagramAccount.id).where(
                     InstagramAccount.expires_at < now() + timedelta(days=7),
                     InstagramAccount.expires_at > now(),
                     InstagramAccount.last_sync < now() - timedelta(days=1),
                 )
             )
         ).all()
-        for account in accounts:
+        for account_id in accounts:
+            account = await db.get(InstagramAccount, account_id, populate_existing=True)
+            if not account:
+                continue
+            owner_id = account.user_id
             try:
+                from app.services.foundation_controls import require_processing
+
+                await require_processing(db, owner_id)
                 await InstagramService().refresh(account)
                 await db.commit()
-            except AppError:
+            except AppError as exc:
                 await db.rollback()
+                from app.services.ingestion import mark_connection_failure
+
+                await mark_connection_failure(db, owner_id, exc.code)
                 structlog.get_logger().warning("instagram_refresh_failed")
         await db.execute(delete(ScrapeCache).where(ScrapeCache.expires_at < now()))
         await db.commit()
 
 
+async def process_publish(ctx, job_id):
+    from app.models.engine import PublishingJob
+    from app.services.publishing import PublishingService
+
+    async with Session() as db:
+        row = await db.get(PublishingJob, job_id)
+        if not row:
+            return
+        async with ctx["redis"].lock(f"worker:user:{row.user_id}", timeout=600, blocking_timeout=1):
+            try:
+                return await PublishingService(db, row.user_id).process(job_id)
+            except AppError as exc:
+                await db.rollback()
+                await db.refresh(row)
+                row.status, row.data = "held", {**row.data, "error": exc.code}
+                await db.commit()
+                return {"id": row.id, "status": row.status, "error": exc.code}
+
+
+async def dispatch_publications(ctx):
+    from app.models.engine import PublishingJob
+
+    async with Session() as db:
+        rows = (
+            await db.scalars(
+                select(PublishingJob)
+                .where(
+                    PublishingJob.scheduled_at <= now(),
+                    PublishingJob.status.in_(
+                        ["scheduled", "processing", "uncertain", "submitting"]
+                    ),
+                )
+                .limit(100)
+            )
+        ).all()
+        for row in rows:
+            await ctx["redis"].enqueue_job(
+                "process_publish", row.id, _job_id=f"publish:{row.id}:{row.status}"
+            )
+
+
+async def cleanup_drafts(ctx):
+    from app.services.privacy import cleanup_expired
+
+    async with Session() as db:
+        await cleanup_expired(db)
+
+
+async def dispatch_daily_deliveries(ctx):
+    from app.models.engine import CreatorProfile
+    from app.services.delivery import enqueue_delivery, enqueue_story_delivery
+
+    cursor = ""
+    while True:
+        async with Session() as db:
+            users = (
+                await db.scalars(
+                    select(CreatorProfile.user_id)
+                    .where(CreatorProfile.user_id > cursor)
+                    .order_by(CreatorProfile.user_id)
+                    .limit(100)
+                )
+            ).all()
+        if not users:
+            break
+        for user_id in users:
+            async with Session() as db:
+                try:
+                    await enqueue_delivery(db, ctx["redis"], user_id)
+                    await enqueue_story_delivery(db, ctx["redis"], user_id)
+                except AppError as exc:
+                    await db.rollback()
+                    structlog.get_logger().info("daily_delivery_deferred", code=exc.code)
+        cursor = users[-1]
+
+
+async def refresh_post_metrics(ctx, publication_id):
+    from app.models.engine import Publication
+    from app.services.metric_refresh import capture_metrics
+
+    async with Session() as db:
+        publication = await db.get(Publication, publication_id)
+        if not publication:
+            return
+        owner_id = publication.user_id
+        lock = ctx["redis"].lock(
+            f"worker:user:{publication.user_id}", timeout=180, blocking_timeout=1
+        )
+        if not await lock.acquire():
+            return
+        try:
+            from app.services.foundation_controls import check_flag, require_processing
+
+            await require_processing(db, owner_id)
+            await check_flag(db, "creator")
+            result = await capture_metrics(db, publication.user_id, publication_id)
+            await db.commit()
+            return result
+        except AppError as exc:
+            await db.rollback()
+            from app.services.ingestion import mark_connection_failure
+
+            await mark_connection_failure(db, owner_id, exc.code)
+            structlog.get_logger().info("metric_refresh_deferred", code=exc.code)
+            return {"status": "deferred", "error": exc.code}
+        finally:
+            await lock.release()
+
+
+async def dispatch_metric_refreshes(ctx):
+    from app.models.engine import Outcome, Publication
+    from app.services.engine_policy import aware
+    from app.services.metric_refresh import due_checkpoint
+
+    settings = get_settings()
+    if not settings.metric_refresh_enabled:
+        return
+    cursor = ""
+    while True:
+        async with Session() as db:
+            rows = (
+                await db.execute(
+                    select(Publication, InstagramAccount)
+                    .join(InstagramAccount, Publication.user_id == InstagramAccount.user_id)
+                    .where(
+                        Publication.id > cursor,
+                        Publication.verified.is_(True),
+                        InstagramAccount.expires_at > now(),
+                    )
+                    .order_by(Publication.id)
+                    .limit(100)
+                )
+            ).all()
+            if not rows:
+                break
+            for publication, account in rows:
+                if publication.data.get("availability") == "removed":
+                    continue
+                if publication.data.get("account_id") != account.id:
+                    continue
+                if publication.data.get("provider_user_id") != account.ig_user_id:
+                    continue
+                checkpoint = due_checkpoint(
+                    aware(publication.published_at), now(), settings.outcome_capture_grace_hours
+                )
+                if not checkpoint:
+                    continue
+                captured = await db.scalar(
+                    select(Outcome.id).where(
+                        Outcome.publication_id == publication.id, Outcome.checkpoint == checkpoint
+                    )
+                )
+                if not captured:
+                    await ctx["redis"].enqueue_job(
+                        "refresh_post_metrics",
+                        publication.id,
+                        _job_id=f"metrics:{publication.id}:{checkpoint}",
+                    )
+            cursor = rows[-1][0].id
+
+
+async def dispatch_instagram_discovery(ctx):
+    from app.models.engine import AccountSync, EngineEvent
+    from app.services.engine_policy import aware, fingerprint
+    from app.services.queue import create_job
+
+    cursor = ""
+    while True:
+        async with Session() as db:
+            state_ids = (
+                await db.scalars(
+                    select(AccountSync.id)
+                    .where(AccountSync.id > cursor)
+                    .order_by(AccountSync.id)
+                    .limit(100)
+                )
+            ).all()
+            if not state_ids:
+                return
+            for state_id in state_ids:
+                state = await db.get(AccountSync, state_id, populate_existing=True)
+                if not state:
+                    continue
+                account = await db.get(InstagramAccount, state.account_id)
+                if (
+                    not account
+                    or account.ig_user_id != state.provider_user_id
+                    or aware(account.expires_at) <= now()
+                ):
+                    continue
+                if (
+                    not state.data.get("automatic_discovery")
+                    or state.data.get("connection_status") == "reconnect_required"
+                ):
+                    continue
+                last = state.data.get("last_sync")
+                if last:
+                    from datetime import datetime
+
+                    if now() - aware(datetime.fromisoformat(last)) < timedelta(hours=24):
+                        continue
+                key = "scheduled-ingestion:" + fingerprint([state.id, now().date().isoformat()])
+                if await db.scalar(
+                    select(EngineEvent.id).where(
+                        EngineEvent.user_id == state.user_id, EngineEvent.event_key == key
+                    )
+                ):
+                    continue
+                try:
+                    job = await create_job(
+                        db,
+                        ctx["redis"],
+                        state.user_id,
+                        "engine",
+                        {
+                            "action": "instagram_sync",
+                            "ingestion_admission": True,
+                            "input": {"mode": "discover"},
+                        },
+                        commit=False,
+                    )
+                    db.add(
+                        EngineEvent(
+                            user_id=state.user_id,
+                            kind="scheduled_ingestion",
+                            event_key=key,
+                            subject_id=state.id,
+                            data={"job_id": job.id},
+                        )
+                    )
+                    await db.commit()
+                except AppError as exc:
+                    await db.rollback()
+                    structlog.get_logger().info("instagram_discovery_deferred", code=exc.code)
+            cursor = state_ids[-1]
+
+
+async def dispatch_creator_identity(ctx):
+    from zoneinfo import ZoneInfo
+
+    from app.models.engine import AccountSync, CreatorProfile, EngineEvent, IngestedPost
+    from app.services.engine_policy import aware, fingerprint
+    from app.services.queue import create_job
+
+    cursor = ""
+    while True:
+        async with Session() as db:
+            ids = (
+                await db.scalars(
+                    select(AccountSync.id)
+                    .where(AccountSync.id > cursor)
+                    .order_by(AccountSync.id)
+                    .limit(100)
+                )
+            ).all()
+            if not ids:
+                return
+            for state_id in ids:
+                state = await db.get(AccountSync, state_id)
+                if not state or not state.data.get("bootstrapped_at"):
+                    continue
+                linked = await db.get(InstagramAccount, state.account_id)
+                if (
+                    not linked
+                    or linked.ig_user_id != state.provider_user_id
+                    or aware(linked.expires_at) <= now()
+                ):
+                    continue
+                pending = await db.scalar(
+                    select(func.count())
+                    .select_from(IngestedPost)
+                    .where(
+                        IngestedPost.account_id == linked.id,
+                        IngestedPost.provider_user_id == linked.ig_user_id,
+                        or_(
+                            IngestedPost.data["analysis_state"].as_string() == "pending",
+                            IngestedPost.data["understanding_state"].as_string() == "pending",
+                        ),
+                    )
+                )
+                if pending:
+                    continue
+                profile = await db.scalar(
+                    select(CreatorProfile).where(CreatorProfile.user_id == state.user_id)
+                )
+                day = now().astimezone(ZoneInfo(profile.timezone if profile else "UTC")).date()
+                key = "identity-day:" + fingerprint([linked.id, linked.ig_user_id, str(day)])
+                owner_id = state.user_id
+                if await db.scalar(
+                    select(EngineEvent.id).where(
+                        EngineEvent.user_id == owner_id, EngineEvent.event_key == key
+                    )
+                ):
+                    continue
+                try:
+                    job = await create_job(
+                        db,
+                        ctx["redis"],
+                        owner_id,
+                        "engine",
+                        {"action": "identity_refresh"},
+                        commit=False,
+                    )
+                    db.add(
+                        EngineEvent(
+                            user_id=owner_id,
+                            kind="identity_refresh_scheduled",
+                            event_key=key,
+                            subject_id=state_id,
+                            data={"job_id": job.id, "day": str(day)},
+                        )
+                    )
+                    await db.commit()
+                except (AppError, IntegrityError):
+                    await db.rollback()
+                    structlog.get_logger().info("creator_identity_deferred")
+            cursor = ids[-1]
+
+
+async def worker_startup(ctx):
+    # Token refresh URLs must not be emitted by HTTP client INFO logging.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
 class WorkerSettings:
-    functions = [run_step]
+    on_startup = worker_startup
+    functions = [run_step, process_publish, refresh_post_metrics]
     cron_jobs = [
         cron(recover_jobs, second={0, 30}, run_at_startup=True),
         cron(refresh_instagram_tokens, hour=3, minute=0),
+        cron(dispatch_publications, second=15),
+        cron(cleanup_drafts, hour=3, minute=30),
+        cron(dispatch_daily_deliveries, minute=set(range(0, 60, 5)), second=45),
+        cron(dispatch_metric_refreshes, minute=set(range(0, 60, 10)), second=20),
+        cron(dispatch_instagram_discovery, minute=set(range(0, 60, 15)), second=25),
+        cron(dispatch_creator_identity, minute=set(range(0, 60, 15)), second=35),
     ]
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
     max_jobs = 8

@@ -4,5 +4,5 @@ class AppError(Exception):
 
 
 class ScrapeError(AppError):
-    def __init__(self, message="Public data provider is unavailable"):
-        super().__init__("SCRAPE_ERROR", message, 502)
+    def __init__(self, message="Public data provider is unavailable", **details):
+        super().__init__("SCRAPE_ERROR", message, 502, **details)

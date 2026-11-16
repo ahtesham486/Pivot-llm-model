@@ -12,7 +12,13 @@ from app.api.deps import DB, CurrentUser, owned
 from app.core.errors import AppError
 from app.db.session import Session
 from app.models.entities import AuditResult, AuditRun, ContentIdea, Influencer, Questionnaire
-from app.schemas.inputs import AuditAccepted, AuditInput, JobAccepted, RegenerateInput, RunView
+from app.schemas.inputs import (
+    AuditAccepted,
+    AuditInput,
+    JobAccepted,
+    RegenerateInput,
+    RunView,
+)
 from app.schemas.responses import AuditResponse
 from app.services.queue import create_job
 
@@ -37,7 +43,16 @@ async def create_audit(
             422,
             missing=missing,
         )
-    run = await create_job(db, request.app.state.redis, user.id, "audit")
+    run = await create_job(
+        db,
+        request.app.state.redis,
+        user.id,
+        "audit",
+        {
+            "wait_for_questionnaire": body.wait_for_questionnaire,
+            "force_refresh": body.force_refresh,
+        },
+    )
     return AuditAccepted(audit_id=run.id, status=run.status)
 
 
@@ -63,6 +78,8 @@ async def get_audit(audit_id: str, user: CurrentUser, db: DB):
 
 @router.get("/audits/{audit_id}/result", response_model=AuditResponse)
 async def get_result(audit_id: str, user: CurrentUser, db: DB):
+    from app.services.redaction import hide_leaders
+
     run = await owned(db, AuditRun, audit_id, user.id)
     if run.status == "cancelled":
         raise AppError("CANCELLED", "Audit was cancelled", 409)
@@ -76,7 +93,7 @@ async def get_result(audit_id: str, user: CurrentUser, db: DB):
     ).all()
     return {
         "audit_id": run.id,
-        "audit": result.data,
+        "audit": await hide_leaders(db, user.id, result.data),
         "content_idea_ids": [idea.id for idea in ideas],
     }
 

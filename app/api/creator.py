@@ -7,8 +7,10 @@ from app.core.errors import AppError
 from app.models.entities import AuditRun, Influencer, Questionnaire
 from app.schemas.inputs import (
     DeepDiveInput,
+    ForceRefreshInput,
     HandleInput,
     JobAccepted,
+    LeaderSelectionInput,
     QuestionnaireInput,
     ReelsInput,
     RunView,
@@ -80,9 +82,29 @@ async def put_questionnaire(body: QuestionnaireInput, user: CurrentUser, db: DB,
 
 
 @router.get("/influencers", tags=["Influencers"])
-async def influencers(user: CurrentUser, db: DB):
-    items = (await db.scalars(select(Influencer).where(Influencer.user_id == user.id))).all()
+async def influencers(user: CurrentUser, db: DB, include_inactive: bool = False):
+    from app.services.leaders import selected_leaders
+
+    query = (
+        select(Influencer).where(Influencer.user_id == user.id)
+        if include_inactive
+        else selected_leaders(user.id)
+    )
+    items = (await db.scalars(query)).all()
     return [{"id": item.id, "username": item.username, "profile": item.profile} for item in items]
+
+
+@router.put(
+    "/influencers/selection", response_model=JobAccepted, status_code=202, tags=["Influencers"]
+)
+async def select_influencers(
+    body: LeaderSelectionInput, user: CurrentUser, db: DB, request: Request
+):
+    return accepted(
+        await create_job(
+            db, request.app.state.redis, user.id, "influencer_select", body.model_dump()
+        )
+    )
 
 
 @router.post("/influencers", response_model=JobAccepted, status_code=202, tags=["Influencers"])
@@ -119,18 +141,35 @@ async def suggest(user: CurrentUser, db: DB, request: Request):
     status_code=202,
     tags=["Influencers"],
 )
-async def analyze_influencer(influencer_id: str, user: CurrentUser, db: DB, request: Request):
+async def analyze_influencer(
+    influencer_id: str,
+    user: CurrentUser,
+    db: DB,
+    request: Request,
+    body: ForceRefreshInput = ForceRefreshInput(),
+):
     item = await owned(db, Influencer, influencer_id, user.id)
     return accepted(
         await create_job(
-            db, request.app.state.redis, user.id, "influencer", {"influencer_id": item.id}
+            db,
+            request.app.state.redis,
+            user.id,
+            "influencer",
+            {"influencer_id": item.id, "force_refresh": body.force_refresh},
         )
     )
 
 
 @router.post("/analysis/profile", response_model=JobAccepted, status_code=202, tags=["Analysis"])
-async def profile(user: CurrentUser, db: DB, request: Request):
-    return accepted(await create_job(db, request.app.state.redis, user.id, "profile"))
+async def profile(
+    user: CurrentUser,
+    db: DB,
+    request: Request,
+    body: ForceRefreshInput = ForceRefreshInput(),
+):
+    return accepted(
+        await create_job(db, request.app.state.redis, user.id, "profile", body.model_dump())
+    )
 
 
 @router.post("/analysis/reels", response_model=JobAccepted, status_code=202, tags=["Analysis"])
@@ -142,10 +181,14 @@ async def reels(body: ReelsInput, user: CurrentUser, db: DB, request: Request):
 
 @router.get("/analysis/{job_id}", response_model=JobResponse, tags=["Analysis"])
 async def job_status(job_id: str, user: CurrentUser, db: DB):
+    from app.services.redaction import hide_leaders
+
     run = await owned(db, AuditRun, job_id, user.id)
     return {
         **RunView.model_validate(run).model_dump(),
-        "result": run.context.get("result") if run.status == "completed" else None,
+        "result": await hide_leaders(db, user.id, run.context.get("result"))
+        if run.status == "completed"
+        else None,
     }
 
 

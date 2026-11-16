@@ -13,9 +13,6 @@ class MemoryService:
         self.s = get_settings()
 
     async def retrieve(self, query):
-        summary = await self.db.scalar(
-            select(UserSummary).where(UserSummary.user_id == self.user_id)
-        )
         base = select(UserMemory).where(
             UserMemory.user_id == self.user_id, UserMemory.superseded_by.is_(None)
         )
@@ -55,6 +52,14 @@ class MemoryService:
             )
 
         rows.sort(key=score, reverse=True)
+        # Observed snapshots/audit prose are not mature performance learning.
+        # Keep them available to the owner's memory UI, but never let them act
+        # as qualified priors in subsequent generation prompts.
+        rows = [
+            row
+            for row in rows
+            if row.kind != "performance_insight" or row.source.startswith("qualified_outcome:")
+        ]
         last_ideas = (
             await self.db.scalars(
                 select(ContentIdea)
@@ -64,7 +69,7 @@ class MemoryService:
             )
         ).all()
         return {
-            "summary": summary.content if summary else "",
+            "summary": "\n".join(row.content for row in rows[:30])[:4000],
             "facts": [
                 {
                     "id": row.id,
@@ -79,15 +84,19 @@ class MemoryService:
         }
 
     async def update(self, data, source):
+        from app.services.redaction import hide_leaders
+
+        data = await hide_leaders(self.db, self.user_id, data)
         existing = await self.retrieve("creator preferences and performance")
         result = await self.llm.generate(
             "memory", {"new_observations": data}, MemoryExtraction, existing
         )
         for fact in result.facts:
             row = await self.db.scalar(
-                select(UserMemory).where(
-                    UserMemory.user_id == self.user_id, UserMemory.fact_key == fact.fact_key
-                )
+                select(UserMemory)
+                .where(UserMemory.user_id == self.user_id, UserMemory.fact_key == fact.fact_key)
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if row and row.source == "user_edit":
                 continue  # Explicit user corrections take precedence over model extraction.
@@ -121,6 +130,7 @@ class MemoryService:
                 .where(UserMemory.user_id == self.user_id, UserMemory.superseded_by.is_(None))
                 .order_by(UserMemory.importance.desc(), UserMemory.updated_at.desc())
                 .limit(30)
+                .execution_options(populate_existing=True)
             )
         ).all()
         content = "\n".join(row.content for row in rows)[:4000]

@@ -13,15 +13,30 @@ from redis.exceptions import LockError, RedisError
 from sqlalchemy import text
 from starlette.exceptions import HTTPException
 
+from app.api.admin import router as admin_router
+from app.api.audience import router as audience_router
 from app.api.audits import router as audits_router
 from app.api.auth import router as auth_router
+from app.api.commercial import router as commercial_router
 from app.api.creator import router as creator_router
+from app.api.engine import router as engine_router
+from app.api.foundations import admin_router as foundation_admin_router
+from app.api.foundations import router as foundations_router
+from app.api.identity import router as identity_router
+from app.api.ingestion import router as ingestion_router
 from app.api.instagram import router as instagram_router
 from app.api.memory import router as memory_router
+from app.api.performance import admin_router as performance_admin_router
+from app.api.performance import router as performance_router
+from app.api.publishing import router as publishing_router
+from app.api.strategy import router as strategy_router
+from app.api.understanding import router as understanding_router
+from app.core.body_limits import RequestBodyLimits
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.db.session import Session, engine
-from app.schemas.responses import ErrorResponse
+from app.schemas.responses import ErrorResponse, HealthResponse
+from app.services import foundation_events as _foundation_events  # noqa: F401
 
 s = get_settings()
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -45,17 +60,19 @@ app = FastAPI(
     lifespan=lifespan,
     description="Async creator audits. Authenticate with a Bearer access token; poll queued jobs or use authenticated SSE.",
     responses={
-        code: {"model": ErrorResponse} for code in (400, 401, 404, 409, 422, 429, 500, 502, 503)
+        code: {"model": ErrorResponse}
+        for code in (400, 401, 404, 409, 413, 422, 429, 500, 502, 503)
     },
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[s.frontend_url],
+    allow_origins=[s.frontend_url] if s.frontend_url else [],
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Idempotency-Key"],
     expose_headers=["X-Request-ID"],
 )
+app.add_middleware(RequestBodyLimits)
 
 
 @app.middleware("http")
@@ -63,6 +80,9 @@ async def request_id(request: Request, call_next):
     request.state.request_id = str(uuid4())
     response = await call_next(request)
     response.headers["X-Request-ID"] = request.state.request_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    if request.url.path.startswith("/api/v1/"):
+        response.headers.setdefault("Cache-Control", "private, no-store")
     return response
 
 
@@ -100,9 +120,19 @@ async def http_error(request, exc):
 @app.exception_handler(Exception)
 async def unexpected_error(request, exc):
     structlog.get_logger().error("request_failed", error_type=type(exc).__name__)
+    # ServerErrorMiddleware renders this handler outside the normal CORS layer.
+    # Preserve a trusted web client's ability to read the sanitized failure.
+    headers = {}
+    if s.frontend_url and request.headers.get("origin") == s.frontend_url:
+        headers = {
+            "Access-Control-Allow-Origin": s.frontend_url,
+            "Access-Control-Allow-Credentials": "true",
+            "Vary": "Origin",
+        }
     return JSONResponse(
         {"error": {"code": "INTERNAL_ERROR", "message": "Request failed", "details": {}}},
         status_code=500,
+        headers=headers,
     )
 
 
@@ -111,19 +141,23 @@ async def redis_error(request, exc):
     if isinstance(exc, LockError):
         return await app_error(
             request,
-            AppError("RESOURCE_BUSY", "A job is updating this resource; retry shortly", 409),
+            AppError(
+                "RESOURCE_BUSY",
+                "Another save is still finishing. Wait a few seconds and try again.",
+                409,
+            ),
         )
     return await app_error(
         request, AppError("QUEUE_UNAVAILABLE", "Redis is temporarily unavailable", 503)
     )
 
 
-@app.get("/health", tags=["Ops"])
+@app.get("/health", tags=["Ops"], response_model=HealthResponse)
 async def health():
     return {"status": "ok"}
 
 
-@app.get("/ready", tags=["Ops"])
+@app.get("/ready", tags=["Ops"], response_model=HealthResponse)
 async def ready(request: Request):
     try:
         async with Session() as db:
@@ -136,6 +170,19 @@ async def ready(request: Request):
 
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(instagram_router, prefix="/api/v1")
+app.include_router(ingestion_router, prefix="/api/v1")
+app.include_router(identity_router, prefix="/api/v1")
+app.include_router(understanding_router, prefix="/api/v1")
 app.include_router(creator_router, prefix="/api/v1")
 app.include_router(audits_router, prefix="/api/v1")
 app.include_router(memory_router, prefix="/api/v1")
+app.include_router(engine_router, prefix="/api/v1")
+app.include_router(foundations_router, prefix="/api/v1")
+app.include_router(foundation_admin_router, prefix="/api/v1")
+app.include_router(commercial_router, prefix="/api/v1")
+app.include_router(admin_router, prefix="/api/v1")
+app.include_router(audience_router, prefix="/api/v1")
+app.include_router(strategy_router, prefix="/api/v1")
+app.include_router(publishing_router, prefix="/api/v1")
+app.include_router(performance_router, prefix="/api/v1")
+app.include_router(performance_admin_router, prefix="/api/v1")

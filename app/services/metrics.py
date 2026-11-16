@@ -4,9 +4,23 @@ from statistics import correlation, mean, median
 from app.schemas.normalized import ProfileNormalized, ReelNormalized
 
 
+def _hook_text(reel: ReelNormalized, limit: int = 220) -> str | None:
+    source = reel.transcript or reel.caption
+    if not source:
+        return None
+    first = source.splitlines()[0].strip()
+    if not first:
+        return None
+    return first if len(first) <= limit else first[: limit - 1].rstrip() + "…"
+
+
 def metrics(reels: list[ReelNormalized], followers: int | None = None) -> dict:
+    view_metric_source = (
+        "play_count" if any(r.play_count is not None for r in reels) else "view_count"
+    )
+
     def views(r):
-        return r.play_count if r.play_count is not None else r.view_count
+        return getattr(r, view_metric_source)
 
     def stats(values):
         values = [v for v in values if v is not None]
@@ -41,6 +55,7 @@ def metrics(reels: list[ReelNormalized], followers: int | None = None) -> dict:
     )
     return {
         "reels_count": len(reels),
+        "view_metric_source": view_metric_source,
         "views": stats([views(r) for r in reels]),
         "likes": stats([r.likes_count for r in reels]),
         "comments": stats([r.comments_count for r in reels]),
@@ -57,19 +72,12 @@ def metrics(reels: list[ReelNormalized], followers: int | None = None) -> dict:
             r.music.song_name for r in reels if r.music and r.music.song_name
         ).most_common(10),
         "caption_length": stats([len(r.caption) for r in reels]),
-        "hooks": [
-            {
-                "shortcode": r.shortcode,
-                "text": (r.transcript or r.caption).splitlines()[0]
-                if r.transcript or r.caption
-                else None,
-            }
-            for r in reels
-        ],
+        "hooks": [{"shortcode": r.shortcode, "text": _hook_text(r)} for r in reels],
         "limitations": [
             "Rates exclude reels with hidden or missing likes/comments.",
             "Posting cadence describes this sample, not the account lifetime.",
             "Correlation is observational and is not evidence of causation.",
+            "Views comparisons use one consistent counter; missing counters are omitted rather than mixed.",
         ],
     }
 

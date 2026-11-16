@@ -1,8 +1,9 @@
 import asyncio
 import hashlib
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
+from time import perf_counter
 
 import httpx
 from apify_client import ApifyClientAsync
@@ -15,17 +16,25 @@ from app.models.entities import ScrapeCache, now
 from app.schemas.normalized import (
     ProfileNormalized,
     ReelNormalized,
+    normalize_collected_comment,
     normalize_profile,
     normalize_reel,
 )
 
 
 class ApifyService:
-    def __init__(self, db, user_id, redis, client=None):
+    def __init__(self, db, user_id, redis, client=None, run_id=None):
         self.db, self.user_id, self.redis = db, user_id, redis
+        self.run_id = run_id
         self.settings = get_settings()
+        self.creator_username: str | None = None
+        # wait_for_finish long-polls; client timeout must exceed actor timeout or big
+        # accounts (e.g. hormozi) fail mid-wait and surface as "unavailable".
+        http_timeout = max(90, self.settings.apify_timeout_seconds + 60)
         self.client = client or ApifyClientAsync(
-            token=self.settings.apify_token.get_secret_value(), max_retries=0, timeout_secs=30
+            token=self.settings.apify_token.get_secret_value(),
+            max_retries=0,
+            timeout_secs=http_timeout,
         )
 
     async def read_with_retry(self, operation):
@@ -39,8 +48,17 @@ class ApifyService:
                 await asyncio.sleep(2**attempt)
 
     async def scrape(self, actor, payload, kind, limit):
+        from app.services.foundation_controls import require_processing, routed_models
+        from app.services.foundation_events import usage_record
+
+        await require_processing(self.db, self.user_id)
+        actors, route_version = await routed_models(self.db, "acquisition_" + kind, [actor])
+        actor = actors[0]
+        started = perf_counter()
         s = self.settings
-        if limit < 1 or limit > s.apify_max_results:
+        if limit < 1 or limit > (
+            s.comment_collection_limit if kind == "comment" else s.apify_max_results
+        ):
             raise ScrapeError("Requested scrape exceeds configured result limit")
         key = hashlib.sha256(json.dumps([actor, payload], sort_keys=True).encode()).hexdigest()
         # Per-user cache avoids cross-tenant retention/deletion conflicts.
@@ -56,16 +74,70 @@ class ApifyService:
             )
             if cached:
                 return cached.data
+            from app.models.engine import EngineEvent
+
+            checkpoint_key = f"apify-acquisition:{key}"
+            checkpoint = await self.db.scalar(
+                select(EngineEvent).where(
+                    EngineEvent.user_id == self.user_id,
+                    EngineEvent.event_key == checkpoint_key,
+                )
+            )
+            if (
+                checkpoint
+                and checkpoint.data.get("status") in {"starting", "uncertain"}
+                and not checkpoint.data.get("run_id")
+            ):
+                raise ScrapeError(
+                    "A prior actor start has no confirmed result; reconcile it before starting again",
+                    retry_safe=False,
+                    category="start_uncertain",
+                )
             run = None
+            if checkpoint and checkpoint.data.get("run_id"):
+                from app.services.engine_policy import aware
+
+                expires = checkpoint.data.get("expires_at")
+                if not expires or aware(datetime.fromisoformat(expires)) > now():
+                    run = {"id": checkpoint.data["run_id"]}
+            if checkpoint is None:
+                checkpoint = EngineEvent(
+                    user_id=self.user_id,
+                    event_key=checkpoint_key,
+                    kind="acquisition_checkpoint",
+                    data={},
+                )
+                self.db.add(checkpoint)
             try:
                 # Do not retry an ambiguous actor start: it may already be billable.
-                run = await self.client.actor(actor).start(
-                    run_input=payload,
-                    memory_mbytes=s.apify_memory_mb,
-                    timeout_secs=s.apify_timeout_seconds,
-                    max_items=limit,
-                    max_total_charge_usd=Decimal(str(s.apify_max_charge_usd)),
-                )
+                if run is None:
+                    checkpoint.data = {
+                        "status": "starting",
+                        "actor": actor,
+                        "cache_key": key,
+                        "expires_at": (
+                            now() + timedelta(seconds=s.scrape_cache_ttl_seconds)
+                        ).isoformat(),
+                    }
+                    await self.db.commit()
+                    run = await self.client.actor(actor).start(
+                        run_input=payload,
+                        memory_mbytes=s.apify_memory_mb,
+                        timeout_secs=s.apify_timeout_seconds,
+                        max_items=limit,
+                        max_total_charge_usd=Decimal(str(s.apify_max_charge_usd)),
+                    )
+                    checkpoint.data = {**checkpoint.data, "status": "accepted", "run_id": run["id"]}
+                    self.db.add(
+                        EngineEvent(
+                            user_id=self.user_id,
+                            event_key=f"apify-run:{run['id']}",
+                            kind="provider_run_accepted",
+                            subject_id=run["id"],
+                            data={"actor": actor, "cache_key": key},
+                        )
+                    )
+                    await self.db.commit()
                 completed = await asyncio.wait_for(
                     self.read_with_retry(
                         lambda: self.client.run(run["id"]).wait_for_finish(
@@ -82,29 +154,143 @@ class ApifyService:
                     )
                 )
                 normalizer = normalize_profile if kind == "profile" else normalize_reel
-                normalized = [
-                    normalizer(item).model_dump(mode="json") for item in items.items[:limit]
-                ]
-                if kind == "profile" and any(p["is_private"] for p in normalized):
+                if kind == "comment":
+                    from app.services.comments import CommentService
+
+                    identity = CommentService(self.db, self.user_id).pseudonym
+
+                    def normalize_comment(item):
+                        return normalize_collected_comment(
+                            item, identity, getattr(self, "creator_username", None)
+                        )
+
+                    normalizer = normalize_comment
+                normalized = []
+                finished = completed.get("finishedAt")
+                captured_at = (
+                    datetime.fromisoformat(finished.replace("Z", "+00:00"))
+                    if isinstance(finished, str)
+                    else finished
+                    if isinstance(finished, datetime)
+                    else now()
+                )
+                for item in items.items[:limit]:
+                    try:
+                        normalized.append(
+                            {
+                                **normalizer(item).model_dump(mode="json"),
+                                "_acquired_at": captured_at.isoformat(),
+                            }
+                        )
+                    except Exception:
+                        # Skip malformed actor rows instead of failing the whole influencer.
+                        continue
+                if kind == "profile" and any(p.get("is_private") for p in normalized):
                     raise ScrapeError("Only public Instagram profiles can be analyzed")
+                if kind == "reel" and not normalized:
+                    raise ScrapeError("No public reels were returned for this account")
+                if kind == "profile" and not normalized:
+                    raise ScrapeError("Public profile was not found")
             except asyncio.CancelledError:
                 if run:
                     await self.client.run(run["id"]).abort()
                 raise
             except Exception as exc:
-                if run:
-                    try:
-                        await self.client.run(run["id"]).abort()
-                    except Exception:
-                        pass
+                failure_key = (
+                    f"acquisition-failure:{run['id']}" if run else f"acquisition-failure:{key}"
+                )
+                existing_usage = await self.db.scalar(
+                    select(EngineEvent.id).where(
+                        EngineEvent.user_id == self.user_id,
+                        EngineEvent.event_key == "usage:" + failure_key,
+                    )
+                )
+                if not existing_usage:
+                    usage_record(
+                        self.db,
+                        self.user_id,
+                        failure_key,
+                        "acquisition",
+                        actor=actor,
+                        success=False,
+                        route_version=route_version,
+                        run_id=self.run_id,
+                        latency_ms=round((perf_counter() - started) * 1000, 3),
+                    )
+                    await self.db.commit()
+                status = getattr(exc, "status_code", None)
+                if run is None:
+                    checkpoint.data = {
+                        **checkpoint.data,
+                        "status": "rejected" if status and 400 <= status < 500 else "uncertain",
+                    }
+                    await self.db.commit()
                 if isinstance(exc, ScrapeError):
                     raise
-                raise ScrapeError() from None
+                provider_status = getattr(exc, "status_code", None)
+                provider_message = str(getattr(exc, "message", "") or "")
+                credential = s.apify_token.get_secret_value()
+                if credential:
+                    provider_message = provider_message.replace(credential, "[redacted]")
+                category = (
+                    "provider_rejected" if provider_status else "transport_or_response_failure"
+                )
+                raise ScrapeError(
+                    "Apify request failed; inspect provider availability, account limits and actor permissions",
+                    provider_status=provider_status,
+                    provider_error_type=getattr(exc, "type", None),
+                    provider_message=provider_message[:300]
+                    if isinstance(exc, ApifyApiError)
+                    else None,
+                    category=category,
+                    retry_safe=bool(run)
+                    and (not provider_status or provider_status in {408, 429, 500, 502, 503, 504}),
+                    actor_id=actor,
+                ) from None
             old = await self.db.scalar(
                 select(ScrapeCache).where(
                     ScrapeCache.user_id == self.user_id, ScrapeCache.cache_key == key
                 )
             )
+            usage_key = "acquisition:" + run["id"]
+            already_logged = await self.db.scalar(
+                select(EngineEvent.id).where(
+                    EngineEvent.user_id == self.user_id,
+                    EngineEvent.event_key == "usage:" + usage_key,
+                )
+            )
+            if not already_logged:
+                usage_record(
+                    self.db,
+                    self.user_id,
+                    usage_key,
+                    "acquisition",
+                    cost=completed.get("usageTotalUsd"),
+                    actor=actor,
+                    provider_run_id=run["id"],
+                    route_version=route_version,
+                    run_id=self.run_id,
+                    items=len(normalized),
+                    success=True,
+                    latency_ms=round((perf_counter() - started) * 1000, 3),
+                )
+                if kind == "comment":
+                    usage_record(
+                        self.db,
+                        self.user_id,
+                        "comments:" + run["id"],
+                        "comments",
+                        items=len(normalized),
+                        success=True,
+                        cost_basis="included_in_acquisition",
+                    )
+            checkpoint.data = {
+                **checkpoint.data,
+                "status": "completed",
+                "dataset_id": completed["defaultDatasetId"],
+                "completed_at": now().isoformat(),
+                "normalized_items": len(normalized),
+            }
             if old:
                 old.data, old.expires_at = (
                     normalized,
@@ -137,16 +323,22 @@ class ApifyService:
             raise ScrapeError("Public profile was not found")
         return ProfileNormalized.model_validate(data[0])
 
-    async def get_recent_reels(self, username, limit=10):
+    async def get_recent_reels(self, username, limit=10, *, with_transcripts: bool | None = None):
+        include_transcript = (
+            self.settings.apify_include_transcript if with_transcripts is None else with_transcripts
+        )
+        payload = {
+            "username": [username],
+            "resultsLimit": limit,
+            "skipPinnedPosts": True,
+            "includeTranscript": include_transcript,
+            "includeDownloadedVideo": self.settings.apify_include_downloaded_video,
+        }
+        if self.settings.apify_include_shares_count:
+            payload["includeSharesCount"] = True
         data = await self.scrape(
             self.settings.apify_reel_actor,
-            {
-                "username": [username],
-                "resultsLimit": limit,
-                "skipPinnedPosts": True,
-                "includeTranscript": False,
-                "includeDownloadedVideo": False,
-            },
+            payload,
             "reel",
             limit,
         )

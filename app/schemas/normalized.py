@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 
 class Music(BaseModel):
@@ -14,10 +14,43 @@ class Comment(BaseModel):
     likes_count: int | None = None
 
 
+class CollectedComment(BaseModel):
+    id: str
+    account_pseudonym: str
+    text: str
+    likes: int | None = None
+    created_at: datetime
+    creator: bool = False
+
+
+def normalize_collected_comment(item, pseudonym, creator_username=None):
+    external_id = item.get("id")
+    account_id = item.get("ownerId") or item.get("ownerUsername")
+    timestamp = item.get("timestamp")
+    if not external_id or not account_id or not timestamp:
+        raise ValueError("Comment identity/timestamp missing")
+    return CollectedComment(
+        id=str(external_id),
+        account_pseudonym=pseudonym(str(account_id)),
+        text=item.get("text") or "",
+        likes=item.get("likesCount"),
+        created_at=timestamp,
+        creator=bool(
+            creator_username
+            and str(item.get("ownerUsername", "")).casefold() == creator_username.casefold()
+        ),
+    )
+
+
 class ReelNormalized(BaseModel):
     shortcode: str
+    owner_id: str | None = None
+    acquired_at: datetime | None = Field(
+        default=None, validation_alias=AliasChoices("_acquired_at", "acquired_at")
+    )
     url: str
     product_type: str | None = None
+    title: str = ""
     caption: str = ""
     hashtags: list[str] = Field(default_factory=list)
     mentions: list[str] = Field(default_factory=list)
@@ -25,6 +58,7 @@ class ReelNormalized(BaseModel):
     comments_count: int | None = None
     play_count: int | None = None
     view_count: int | None = None
+    shares_count: int | None = None
     duration: float | None = None
     timestamp: datetime | None = None
     is_pinned: bool = False
@@ -36,7 +70,14 @@ class ReelNormalized(BaseModel):
     first_comment: str | None = None
     latest_comments: list[Comment] = Field(default_factory=list)
 
-    @field_validator("likes_count", "comments_count", "play_count", "view_count", mode="before")
+    @field_validator(
+        "likes_count",
+        "comments_count",
+        "play_count",
+        "view_count",
+        "shares_count",
+        mode="before",
+    )
     @classmethod
     def hidden_count(cls, value):
         return None if value is None or value < 0 else value
@@ -79,17 +120,26 @@ def normalize_reel(item):
     def names(values):
         return [v.get("username", "") if isinstance(v, dict) else str(v) for v in (values or [])]
 
+    caption = item.get("caption") or ""
+    title = (item.get("title") or caption.split("\n", 1)[0]).strip()[:180]
     return ReelNormalized(
         shortcode=shortcode,
+        owner_id=str(item.get("ownerId") or item.get("ownerUsername"))
+        if (item.get("ownerId") or item.get("ownerUsername"))
+        else None,
         url=f"https://www.instagram.com/reel/{shortcode}/",
         product_type=item.get("productType"),
-        caption=item.get("caption") or "",
+        title=title,
+        caption=caption,
         hashtags=item.get("hashtags") or [],
         mentions=item.get("mentions") or [],
         likes_count=item.get("likesCount"),
         comments_count=item.get("commentsCount"),
         play_count=item.get("videoPlayCount"),
         view_count=item.get("videoViewCount"),
+        shares_count=item.get("sharesCount")
+        if item.get("sharesCount") is not None
+        else item.get("videoShareCount"),
         duration=item.get("videoDuration"),
         timestamp=item.get("timestamp"),
         is_pinned=bool(item.get("isPinned")),

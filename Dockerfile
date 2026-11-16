@@ -1,8 +1,13 @@
-FROM python:3.12-slim
+ARG BASE_IMAGE=python:3.12-slim
+FROM ${BASE_IMAGE}
+USER root
 WORKDIR /srv
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core fonts-noto-core \
+    && rm -rf /var/lib/apt/lists/*
 COPY pyproject.toml ./
 COPY app ./app
-RUN pip install --no-cache-dir . && useradd --create-home audit
+RUN pip install --no-cache-dir '.[speech]' && (id -u audit >/dev/null 2>&1 || useradd --create-home audit)
+RUN mkdir -p /srv/.local/uploads /srv/.local/models && chown -R audit:audit /srv/.local
 COPY alembic.ini ./
 COPY migrations ./migrations
 USER audit

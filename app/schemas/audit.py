@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 
 class StrictModel(BaseModel):
@@ -8,12 +8,31 @@ class StrictModel(BaseModel):
 
 
 class Finding(StrictModel):
-    text: str
+    text: str = Field(min_length=1, max_length=10000)
     evidence: list[str] = Field(min_length=1)
+
+
+class ReelBreakdown(StrictModel):
+    shortcode: str
+    title: str
+    description: str
+    views: int | None = None
+    likes: int | None = None
+    comments: int | None = None
+    shares: int | None = None
+    duration_seconds: float | None = None
+    transcript_available: bool
+    rank_in_sample: int | None = Field(default=None, ge=1)
+    view_metric_source: Literal["play_count", "view_count", "unavailable"] = "unavailable"
+    hook: Finding
+    script_summary: Finding
+    cta: Finding
+    why_it_ranked: Finding
 
 
 class Analysis(StrictModel):
     detected_language: Literal["Urdu", "Roman Urdu", "Arabic", "English", "mixed", "unknown"]
+    reel_breakdowns: list[ReelBreakdown] = Field(default_factory=list)
     themes: list[Finding]
     hook_patterns: list[Finding]
     formats: list[Finding]
@@ -22,12 +41,26 @@ class Analysis(StrictModel):
     recommendations: list[Finding]
     limitations: list[str]
 
+    @model_validator(mode="after")
+    def exact_source_coverage(self, info: ValidationInfo):
+        if info.context is None:
+            return self
+        source = (info.context or {}).get("source", {})
+        targets = list(source.get("reels") or [])
+        for leader in source.get("influencers") or []:
+            targets.extend(leader.get("reels") or [])
+        expected = {row["shortcode"] for row in targets if row.get("shortcode")}
+        actual = [row.shortcode for row in self.reel_breakdowns]
+        if len(actual) != len(set(actual)) or set(actual) != expected:
+            raise ValueError("reel_breakdowns must include each supplied shortcode exactly once")
+        return self
+
 
 class Beat(StrictModel):
     start_seconds: int = Field(ge=0)
     end_seconds: int = Field(gt=0)
     role: Literal["hook", "body", "payoff", "cta"]
-    text: str
+    text: str = Field(min_length=1, max_length=10000)
 
 
 class HashtagGroup(StrictModel):
@@ -37,18 +70,18 @@ class HashtagGroup(StrictModel):
 
 
 class ContentPiece(StrictModel):
-    title: str
-    angle: str
+    title: str = Field(min_length=1, max_length=500)
+    angle: str = Field(min_length=1, max_length=2000)
     why_it_will_work: Finding
-    hook: str
+    hook: str = Field(min_length=1, max_length=2000)
     alternative_hooks: list[str] = Field(min_length=2, max_length=2)
     script: list[Beat] = Field(min_length=4)
-    shot_list: list[str]
-    on_screen_text: list[str]
-    audio_music_suggestion: str
-    cta: str
-    caption: str
-    description: str
+    shot_list: list[str] = Field(min_length=1)
+    on_screen_text: list[str] = Field(min_length=1)
+    audio_music_suggestion: str = Field(min_length=1)
+    cta: str = Field(min_length=1)
+    caption: str = Field(min_length=1)
+    description: str = Field(min_length=1)
     hashtags: list[HashtagGroup]
     best_posting_time_suggestion: str
     estimated_duration_seconds: int = Field(gt=0, le=600)
@@ -57,6 +90,16 @@ class ContentPiece(StrictModel):
 
     @model_validator(mode="after")
     def script_timing(self):
+        if any(
+            not text.strip()
+            for text in [
+                *self.shot_list,
+                *self.on_screen_text,
+                *self.alternative_hooks,
+                *self.references,
+            ]
+        ):
+            raise ValueError("Production lists cannot contain blank entries")
         if (
             self.script[0].role != "hook"
             or self.script[0].start_seconds != 0
@@ -124,6 +167,14 @@ class DeepDiveItem(StrictModel):
 
 class DeepDive(StrictModel):
     reels: list[DeepDiveItem]
+    limitations: list[str]
+
+
+class ContentIdeasBundle(StrictModel):
+    """Exactly three ready-to-shoot pieces with full production fields."""
+
+    language: str
+    ideas: list[ContentPiece] = Field(min_length=3, max_length=3)
     limitations: list[str]
 
 

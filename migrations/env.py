@@ -4,6 +4,7 @@ from alembic import context
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import get_settings
+from app.models import engine as engine_models  # noqa: F401
 from app.models.entities import Base
 
 

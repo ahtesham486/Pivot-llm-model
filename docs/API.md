@@ -1,3 +1,5 @@
+> Current engine expansion (2026-11-03): see [ENGINE-API.md](ENGINE-API.md) and [FEATURE-TRACEABILITY.md](FEATURE-TRACEABILITY.md). Earlier notes below describe the original audit service and may be superseded: custom email/password auth, strict OAuth state, request idempotency, versioning, admin and commercial APIs are now present. Live readiness is tracked separately.
+
 # Frontend integration
 
 Base path: `/api/v1`. Ops endpoints are `/health` and `/ready`. Interactive docs are `/docs`; the full contract is in `openapi.json`.
@@ -6,15 +8,18 @@ All authenticated requests use `Authorization: Bearer ACCESS_TOKEN`. Keep refres
 
 ## Integration sequence
 
-1. `POST /auth/register` with `{"email":"creator@example.com","password":"a-long-unique-password"}` returns `access_token`, `refresh_token`, `token_type`. `POST /auth/login` uses the same body. `POST /auth/refresh` takes `{"refresh_token":"..."}`. `GET /me` returns the user's ID/email.
-2. Authenticated `GET /instagram/connect` returns `{"authorization_url":"https://www.instagram.com/oauth/authorize?..."}`. Navigate to that URL. On frontend redirect, call `GET /instagram/account` to confirm connection. The response contains a safe profile snapshot and expiry, never an Instagram access token.
+1. **Instagram-first auth (no email/password).** `POST /auth/connect` with `{"username":"earnovalab"}` returns `{session_id, authorization_url, username}`. Open `authorization_url` in the browser; Meta OAuth is the only identity check. After consent, the callback stores one-time API tokens. Frontend should call `GET /auth/session/{session_id}` once (or follow `/connect/success?session_id=`). That returns `access_token`, `refresh_token`, `token_type`, `username`. `POST /auth/refresh` rotates refresh tokens. `GET /me` returns `{id, username, instagram_connected, instagram_username}`. Password register/login endpoints were removed on purpose — Meta OAuth is the login.
+2. Authenticated `GET /instagram/connect` reconnects Instagram for an already signed-in user. `GET /instagram/account` returns a safe profile snapshot and expiry, never an Instagram access token. The username typed at `/auth/connect` must match the Instagram account that completes OAuth (`USERNAME_MISMATCH` otherwise).
 3. `POST /influencers` with `{"username":"chef_example"}` returns `202 {"job_id":"uuid","status":"queued"}`. Validation of existence/public visibility happens in the worker. Poll `/analysis/{job_id}` and, when completed, refresh `GET /influencers`. Maximum three saved influencers. Delete with `/influencers/{id}`.
 4. Render `GET /questionnaire/schema`, whose `questions` include ID, label, type, options and required status. Its `json_schema` contains nested audience definitions and constraints. Save with `PUT /questionnaire` using the example below. This also queues a memory update and returns `memory_job_id`.
 5. `POST /audits` with `{}` returns `202 {"audit_id":"uuid","status":"queued"}`. Missing setup returns `422` with `error.details.missing`, e.g. `["questionnaire","influencers"]`. To collect the questionnaire while the first four steps execute, explicitly send `{"wait_for_questionnaire":true}`. Influencer and valid Instagram prerequisites still apply.
+
+**7-day linked reuse (default `ANALYSIS_REUSE_DAYS=7`):** Single APIs (`/analysis/profile`, `/analysis/reels`, influencer analyze, `/deep-dive`) and full `/audits` share the same memory window. If that step completed within the last 7 days, the next linked call reuses it (no Apify/LLM repeat). After 7 days the next call refreshes from scratch. `AUDIT_GENERATION` always runs fresh. Historical runs, audit results, and user memory are **never deleted** by this window (month-end reports stay intact). Pass `{"force_refresh":true}` to bypass reuse.
 6. Poll `GET /audits/{id}` every 2–5 seconds or open the authenticated stream. Each step has `status`, `progress` (0/10/100), `attempts`, and optionally a safe error code. This is step completion progress, not a predicted ETA.
 7. `GET /audits/{id}/result` returns `{audit_id, audit, content_idea_ids}`. The three IDs correspond to `audit.content_ideas` in order. Results may be available while memory update is still running or if memory update failed; inspect run status separately. Pending results return `409 RESULT_NOT_READY`.
-8. `POST /content-ideas/{id}/feedback` with `{"status":"posted","posted_reel_url":"https://www.instagram.com/reel/ABC123/","note":"Used the second hook"}` returns a feedback ID and memory job ID. Statuses: `used`, `liked`, `disliked`, `posted`. A later audit links that reel's observed metrics to this idea.
-9. `POST /content-ideas/{id}/regenerate` with `{"instruction":"Make it funnier"}` returns a job. Completion replaces the idea in both the idea row and its audit result. Poll `/analysis/{job_id}`; its result includes the updated idea.
+8. After reels (+ optional influencer analyze + deep-dive), call `POST /recommendations` with `{"question":"Generate 3 ready-to-shoot reels focused on …"}`. This job reuses the last-7-day analysis + questionnaire + user memory and returns **exactly 3** full ready-to-shoot pieces (title, angle, hooks, timestamped script, shots, on-screen text, audio, CTA, caption, description, big/mid/niche hashtags, timing, difficulty). Poll `GET /analysis/{job_id}` — result has `idea_ids` + `ideas`. Full audits also embed 3 ideas in `audit.content_ideas`.
+9. `POST /content-ideas/{id}/feedback` with `{"status":"posted","posted_reel_url":"https://www.instagram.com/reel/ABC123/","note":"Used the second hook"}` returns a feedback ID and memory job ID. Statuses: `used`, `liked`, `disliked`, `posted`. A later audit links that reel's observed metrics to this idea.
+10. `POST /content-ideas/{id}/regenerate` with `{"instruction":"Make it funnier"}` returns a job. Completion replaces the idea row (and its audit slot when the idea came from an audit). Poll `/analysis/{job_id}`.
 
 ## Questionnaire example
 
@@ -48,10 +53,10 @@ Every operation that calls Apify or an LLM returns a queued job, including influ
 | Profile analysis | `POST /analysis/profile` |
 | Reel analysis | `POST /analysis/reels` with `{"limit":10}` (1–10) |
 | Influencer analysis | `POST /influencers/{id}/analyze` |
-| Deep dive | `POST /deep-dive` with `{"count":3,"reel_shortcodes":[]}`; supplied codes must belong to the sampled creator reels |
+| Deep dive | `POST /deep-dive` with `{"count":3,"reel_shortcodes":[],"force_refresh":false}`; reuses reels/deep-dive from the last 7 days. Prefer `POST /analysis/reels` once first. Same shortcodes reuse prior deep-dive LLM. Caption-only reels are warnings, not failures. |
 | Deep dive status | `GET /deep-dive/{id}` |
+| Generate 3 content ideas | `POST /recommendations` with `{"question":"Generate 3 ready-to-shoot reels…"}`; needs questionnaire + reels (≤7 days); uses influencer/deep-dive/memory. Result: full title/hook/script/CTA/hashtags/caption/shots… |
 | Optional suggestions | `POST /influencers/suggest`; feature flag off by default |
-| Recommendations | `POST /recommendations` with `{"question":"What should I post this week?"}` |
 | Cancel any job | `POST /audits/{job_id}/cancel` |
 
 Run statuses: `queued`, `running`, `waiting_questionnaire`, `completed`, `failed`, `cancelled`. A questionnaire PUT resumes waiting runs. Jobs have a maximum of three application step attempts for transient failures. Cancellation is persisted first, then requests an active ARQ abort. A provider request already accepted may still incur charges. Completed/failed runs are not cancelled retroactively. A new run is required after terminal failure; it may reuse unexpired scrape cache entries.

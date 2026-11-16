@@ -43,13 +43,29 @@ class HandleInput(Input):
     username: str = Field(pattern=r"^[A-Za-z0-9._]{1,30}$")
 
 
+class LeaderSelectionInput(Input):
+    usernames: list[str] = Field(min_length=1, max_length=3)
+
+    @field_validator("usernames")
+    @classmethod
+    def handles(cls, values):
+        result = [
+            HandleInput(username=value.strip().lstrip("@")).username.lower() for value in values
+        ]
+        if len(result) != len(set(result)):
+            raise ValueError("Choose distinct Instagram handles")
+        return result
+
+
 class ReelsInput(Input):
-    limit: int = Field(default=10, ge=1, le=10)
+    limit: int = Field(default=50, ge=1, le=50)
+    force_refresh: bool = False
 
 
 class DeepDiveInput(Input):
     reel_shortcodes: list[str] = Field(default_factory=list, max_length=3)
     count: int = Field(default=3, ge=1, le=3)
+    force_refresh: bool = False
 
     @field_validator("reel_shortcodes")
     @classmethod
@@ -59,8 +75,13 @@ class DeepDiveInput(Input):
         return values
 
 
+class ForceRefreshInput(Input):
+    force_refresh: bool = False
+
+
 class AuditInput(Input):
     wait_for_questionnaire: bool = False
+    force_refresh: bool = False
 
 
 class RegenerateInput(Input):
@@ -93,7 +114,11 @@ class MemoryPatch(Input):
 
 
 class RecommendationInput(Input):
-    question: str = Field(default="What should I post this week?", max_length=2000)
+    question: str = Field(
+        default="Generate 3 ready-to-shoot reels for me this week",
+        max_length=2000,
+        description="Creative focus / planning question for the 3 full content ideas",
+    )
 
 
 class JobAccepted(BaseModel):

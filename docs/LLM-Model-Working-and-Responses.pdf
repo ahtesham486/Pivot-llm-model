@@ -1,0 +1,1080 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+2 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>
+endobj
+4 0 obj
+<< /Length 4159 >>
+stream
+BT
+/Helvetica-Bold 18.0 Tf
+1 0 0 1 54.0 728.0 Tm
+(LLM Model Working and Responses) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 692.0 Tm
+(Instagram Creator Audit Platform ? API Brief) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 679.0 Tm
+(Product: Pivot LLM Model ∑ Creator Intelligence Backend) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 666.0 Tm
+(Audience: Product, engineering, and Meta / partner review) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 653.0 Tm
+(Scope: Complete Postman collection APIs, analysis pipeline, influencer intelligence, and) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 640.0 Tm
+(three ready-to-shoot content ideas) Tj
+/Helvetica 9.0 Tf
+1 0 0 1 54.0 619.0 Tm
+(______________________________________________________________________________) Tj
+/Helvetica-Bold 13.0 Tf
+1 0 0 1 54.0 585.0 Tm
+(1. Executive summary) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 556.0 Tm
+(This backend helps Instagram creators \(Business / Creator accounts\) connect via Meta) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 543.0 Tm
+(Instagram Login, analyze their own profile and reels, study competitor influencers \(profile) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 530.0 Tm
+(+ reels + transcripts + comments\), run a deep dive and full audit, then generate exactly) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 517.0 Tm
+(three ready-to-shoot content ideas grounded in evidence and durable user memory.) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 492.0 Tm
+(Layer | Role) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 481.0 Tm
+(**Meta Instagram Login + Graph** | OAuth login, long-lived token, connected creator `/me`) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 470.0 Tm
+(profile) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 459.0 Tm
+(**Apify scrapers** | Public influencer/creator reels, captions, transcripts, comments,) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 448.0 Tm
+(engagement counts) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 437.0 Tm
+(**Deterministic metrics** | Views/likes/comments stats, cadence, correlations, best/worst reel) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 426.0 Tm
+(**OpenRouter LLM** | Per-reel breakdowns, themes, hooks, deep dive, audit, 3 content pieces) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 415.0 Tm
+(**PostgreSQL + Redis + ARQ** | Persistence, 7-day analysis reuse, async jobs) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 392.0 Tm
+(Important: Reels, comments, and transcripts for analysis come from Apify, not Meta Insights.) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 379.0 Tm
+(Meta is used for authentication and the connected account?s basic profile.) Tj
+/Helvetica 9.0 Tf
+1 0 0 1 54.0 358.0 Tm
+(______________________________________________________________________________) Tj
+/Helvetica-Bold 13.0 Tf
+1 0 0 1 54.0 324.0 Tm
+(2. Recommended Postman flow) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 295.0 Tm
+(? Health / Ready) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 283.0 Tm
+(? Auth Connect ? browser OAuth ? Claim session \(JWT\)) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 271.0 Tm
+(? Instagram Account) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 259.0 Tm
+(? Add influencer ? Analyze influencer) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 247.0 Tm
+(? Save questionnaire) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 235.0 Tm
+(? Analyze my profile / reels ? Deep dive \(optional\)) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 223.0 Tm
+(? Start audit or Recommendations \(3 content ideas\)) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 211.0 Tm
+(? Feedback / regenerate / memory) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 191.0 Tm
+(Auth header after claim: Authorization: Bearer {{access_token}}) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 178.0 Tm
+(Poll pattern: GET /api/v1/analysis/{{job_id}} until status=completed.) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 157.0 Tm
+(7-day reuse \(ANALYSIS_REUSE_DAYS=7\): profile / reels / influencer / deep-dive / audit) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 144.0 Tm
+(intermediate steps reuse prior completed work. History and user memory are never deleted by) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 131.0 Tm
+(this window. Use force_refresh: true to rescrape.) Tj
+/Helvetica 9.0 Tf
+1 0 0 1 54.0 110.0 Tm
+(______________________________________________________________________________) Tj
+/Helvetica-Bold 13.0 Tf
+1 0 0 1 54.0 76.0 Tm
+(3. How influencer analysis works) Tj
+/Helvetica 8 Tf
+1 0 0 1 54.0 28 Tm
+(LLM Model Working and Responses  |  Page 1 of 8) Tj
+ET
+endstream
+endobj
+5 0 obj
+<< /Length 4460 >>
+stream
+BT
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 738.0 Tm
+(API: POST /api/v1/influencers/{influencer_id}/analyze) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 725.0 Tm
+(Job kind: influencer ∑ step INFLUENCERS) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 696.0 Tm
+(3.1 Data collected \(Apify\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 668.0 Tm
+(Area | Fields used in analysis) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 657.0 Tm
+(**Profile** | `username`, `name`, `biography`, `followers`, `following`, `external_url`,) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 646.0 Tm
+(`is_private`) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 635.0 Tm
+(**Each reel** | `shortcode`, `url`, `title`, `caption`, `timestamp`, `duration`, `play_count` /) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 624.0 Tm
+(views, `likes_count`, `comments_count`, `shares_count` \(optional/paid\), `hashtags`, `mentions`,) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 613.0 Tm
+(`music`, `coauthors`, `tagged_users`, `transcript`) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 602.0 Tm
+(**Comments** | `comments_count`, `first_comment`, `latest_comments[]` with `text` +) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 591.0 Tm
+(`likes_count` \(sample of recent comments\)) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 560.0 Tm
+(3.2 Deterministic metrics \(no LLM\)) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 536.0 Tm
+(Computed on the reel sample: average/median views, likes, comments; engagement % of views) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 523.0 Tm
+(and of followers; best/worst reel; posting interval; observed posts/week; duration?views) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 510.0 Tm
+(correlation; top hashtags/music; caption length; hook text snippets \(first line of) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 497.0 Tm
+(transcript or caption\).) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 468.0 Tm
+(3.3 LLM comparison output \(`result.comparison`\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 440.0 Tm
+(Block | Meaning) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 429.0 Tm
+(`detected_language` | Language inferred from captions/transcripts) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 418.0 Tm
+(`reel_breakdowns[]` | Per reel: title, views/likes/comments, `transcript_available`, ranked) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 407.0 Tm
+(position, **hook**, **script_summary**, **cta**, **why_it_ranked** ? each with evidence) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 396.0 Tm
+(citations) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 385.0 Tm
+(`themes` | Recurring content themes) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 374.0 Tm
+(`hook_patterns` | Opening patterns that correlate with performance) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 363.0 Tm
+(`formats` | Formats \(long-form, micro-framework, consultation, etc.\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 352.0 Tm
+(`strengths` / `weaknesses` | What works / what fails, evidence-backed) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 341.0 Tm
+(`recommendations` | Actionable improvements for this influencer style) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 330.0 Tm
+(`limitations` | Missing shares, caption-only reels, sample size, etc.) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 299.0 Tm
+(3.4 Completed job envelope \(example shape\)) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 271.0 Tm
+({) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 261.0 Tm
+("id": "5c66eb78-9d9f-4ed6-80a3-226e223f2c49",) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 251.0 Tm
+("kind": "influencer",) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 241.0 Tm
+("status": "completed",) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 231.0 Tm
+("steps": { "INFLUENCERS": { "status": "completed", "attempts": 1, "progress": 100 } },) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 221.0 Tm
+("warnings": [],) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 211.0 Tm
+("cost_totals": { "llm_tokens": 88097, "unpriced_calls": 0, "llm_reported_usd": 0.0 },) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 201.0 Tm
+("result": {) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 191.0 Tm
+("creator": {},) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 181.0 Tm
+("comparison": { "...themes, formats, strengths, weaknesses, hook_patterns, recommendations,) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 171.0 Tm
+(reel_breakdowns..." },) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 161.0 Tm
+("influencers": [{ "profile": {}, "reels": [], "metrics": {} }]) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 151.0 Tm
+(}) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 141.0 Tm
+(}) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 111.0 Tm
+(3.5 Example ? profile, metrics, comments \(Hormozi) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 97.0 Tm
+(sample\)) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 73.0 Tm
+(Profile \(influencers[0].profile\)) Tj
+/Helvetica 8 Tf
+1 0 0 1 54.0 28 Tm
+(LLM Model Working and Responses  |  Page 2 of 8) Tj
+ET
+endstream
+endobj
+6 0 obj
+<< /Length 4627 >>
+stream
+BT
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 738.0 Tm
+(Field | Example) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 727.0 Tm
+(name / username | Alex Hormozi / `hormozi`) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 716.0 Tm
+(followers | ~5.1M) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 705.0 Tm
+(biography | Founder Acquisition.com? free scaling roadmap) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 694.0 Tm
+(external_url | acquisition.com roadmap link) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 671.0 Tm
+(Per-reel raw payload highlights) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 650.0 Tm
+(? URL, shortcode, title, caption, duration, timestamp) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 638.0 Tm
+(? play_count / likes / comments / shares \(shares may be null\)) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 626.0 Tm
+(? Full transcript when available) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 614.0 Tm
+(? first_comment + latest_comments[] \(text, likes_count\)) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 602.0 Tm
+(? Music, hashtags, mentions, coauthors, paid partnership flags) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 582.0 Tm
+(Comments in analysis: treated as CTA response signals and audience reaction evidence ? e.g.) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 569.0 Tm
+(many ?WIN? / ?MAP? keyword replies on CTA reels vs empty latest_comments on weak reels \(e.g.) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 556.0 Tm
+(0 comments on lowest-ranked clip\). Combined with caption CTA and transcript CTA for) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 543.0 Tm
+(consistency checks \(mismatch flagged as a weakness\).) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 522.0 Tm
+(Deterministic metrics example) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 497.0 Tm
+(Metric | Sample value) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 486.0 Tm
+(reels_count | 10) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 475.0 Tm
+(views average / median | ~146k / ~169k) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 464.0 Tm
+(likes average / median | ~3.8k / ~2.6k) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 453.0 Tm
+(comments average / median | ~88 / ~64) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 442.0 Tm
+(best_reel / worst_reel | `De-oMWlBV0a` / `De678_WjJDy`) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 431.0 Tm
+(duration_views_correlation | ~0.56) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 420.0 Tm
+(observed_posts_per_week | ~44 \(sample window\)) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 389.0 Tm
+(3.6 Example ? LLM `comparison` blocks) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 365.0 Tm
+(Themes \(evidence-cited\): business scaling, personal finance from adversity, leadership) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 352.0 Tm
+(frameworks, sales systems, mindset, pivot vs persist, tax/legal for founders, AI adaptation,) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 339.0 Tm
+(recruiting models, truth-telling as differentiation.) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 318.0 Tm
+(Formats: long-form mentorship \(15+ min\), short philosophical monologue \(~90s\), consultation) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 305.0 Tm
+(call clips \(2?5 min\), micro-frameworks \(30?60s\), event/seminar clips, compressed) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 292.0 Tm
+(consultation + tool pitch.) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 271.0 Tm
+(Hook patterns that win vs lose: personal narrative / named struggle \(top performer\); bold) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 258.0 Tm
+(philosophical claim; high-stakes dollar urgency; decision-framework questions. Abstract) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 245.0 Tm
+(metaphor without concrete application underperformed.) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 224.0 Tm
+(Per-reel reel_breakdowns[] fields) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 199.0 Tm
+(Field | Purpose) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 188.0 Tm
+(`rank_in_sample` | 1 = best in this scrape) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 177.0 Tm
+(`title`, `shortcode`, `views`, `likes`, `comments`, `shares`, `duration_seconds` | Ranking) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 166.0 Tm
+(inputs) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 155.0 Tm
+(`transcript_available` | Whether script analysis used audio text) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 144.0 Tm
+(`hook` | Opening pattern + evidence quote) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 133.0 Tm
+(`script_summary` | Beat-by-beat arc \(hook ? body ? payoff ? CTA\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 122.0 Tm
+(`cta` | Caption/transcript call-to-action \(or ?none?\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 111.0 Tm
+(`why_it_ranked` | Why this reel placed where it did vs sample averages) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 100.0 Tm
+(`description` | Caption text) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 77.0 Tm
+(Strengths / weaknesses / recommendations are always evidence-backed \(shortcodes, metrics,) Tj
+/Helvetica 8 Tf
+1 0 0 1 54.0 28 Tm
+(LLM Model Working and Responses  |  Page 3 of 8) Tj
+ET
+endstream
+endobj
+7 0 obj
+<< /Length 3761 >>
+stream
+BT
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 738.0 Tm
+(caption/transcript quotes\). Limitations call out missing shares, sample size, observational) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 725.0 Tm
+(correlations, and transcript-only \(no visual hook verification\).) Tj
+/Helvetica 9.0 Tf
+1 0 0 1 54.0 704.0 Tm
+(______________________________________________________________________________) Tj
+/Helvetica-Bold 13.0 Tf
+1 0 0 1 54.0 670.0 Tm
+(4. How creator analysis works) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 637.0 Tm
+(API | What it does) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 626.0 Tm
+(`POST /analysis/profile` | Graph `/me` + optional Apify enrichment ? profile metrics) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 615.0 Tm
+(`POST /analysis/reels` | Scrape creator reels + transcripts + comments ? metrics + LLM reel) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 604.0 Tm
+(breakdowns) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 593.0 Tm
+(`POST /deep-dive` | Reuses ?7-day reels; deep hook / structure / pacing / CTA / improvements) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 582.0 Tm
+(per selected reel) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 571.0 Tm
+(`POST /audits` | Full pipeline: PROFILE ? REELS ? INFLUENCERS ? DEEP_DIVE ? QUESTIONNAIRE ?) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 560.0 Tm
+(AUDIT_GENERATION ? MEMORY) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 537.0 Tm
+(Audit result includes summary scores, strengths/weaknesses, 30-day plan, influencer) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 524.0 Tm
+(insights, and three content_ideas.) Tj
+/Helvetica 9.0 Tf
+1 0 0 1 54.0 503.0 Tm
+(______________________________________________________________________________) Tj
+/Helvetica-Bold 13.0 Tf
+1 0 0 1 54.0 469.0 Tm
+(5. Three content ideas ? how you get everything) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 432.0 Tm
+(Primary API \(Postman: Recommendations\)) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 408.0 Tm
+(POST /api/v1/recommendations) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 383.0 Tm
+({) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 373.0 Tm
+("question": "Generate 3 ready-to-shoot reels focused on free AI tools for Pakistani) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 363.0 Tm
+(students") Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 353.0 Tm
+(}) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 331.0 Tm
+(Prerequisites: questionnaire + creator reels analysis within 7 days. Prefer influencer) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 318.0 Tm
+(analyze + deep dive already done for richer transfer.) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 297.0 Tm
+(Poll: GET /api/v1/analysis/{job_id}) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 276.0 Tm
+(Completed result shape:) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 251.0 Tm
+({) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 241.0 Tm
+("language": "English",) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 231.0 Tm
+("idea_ids": ["uuid-1", "uuid-2", "uuid-3"],) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 221.0 Tm
+("ideas": [) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 211.0 Tm
+({ "id": "uuid-1", "position": 0, "data": { /* ContentPiece */ } }) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 201.0 Tm
+(],) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 191.0 Tm
+("limitations": []) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 181.0 Tm
+(}) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 151.0 Tm
+(Each of the 3 ContentPieces includes \(full field) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 137.0 Tm
+(brief\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 109.0 Tm
+(Field | What you get) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 98.0 Tm
+(`title` | Working title of the reel \(shoot-ready naming\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 87.0 Tm
+(`description` | Internal summary of the piece concept) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 76.0 Tm
+(`angle` | Strategic positioning vs audience / niche) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 65.0 Tm
+(`why_it_will_work` | Reasoning grounded in prior reel performance, influencer patterns,) Tj
+/Helvetica 8 Tf
+1 0 0 1 54.0 28 Tm
+(LLM Model Working and Responses  |  Page 4 of 8) Tj
+ET
+endstream
+endobj
+8 0 obj
+<< /Length 4362 >>
+stream
+BT
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 738.0 Tm
+(questionnaire, memory) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 727.0 Tm
+(`hook` | Primary spoken opening \(first ~0?3 seconds\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 716.0 Tm
+(`alternative_hooks` | Exactly **two** alternate openings to A/B test) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 705.0 Tm
+(`script[]` | Ordered beats with timing: **hook \(0?3s\)** ? body beats ? payoff ? **cta**) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 694.0 Tm
+(`cta` | Spoken and/or on-screen call to action \(comment keyword, link-in-bio, etc.\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 683.0 Tm
+(`shot_list` | Camera / B-roll / screen-recording directions) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 672.0 Tm
+(`on_screen_text` | Overlay lines synced to beats) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 661.0 Tm
+(`audio_music_suggestion` | Original audio vs track guidance) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 650.0 Tm
+(`caption` | Full Instagram caption ready to paste) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 639.0 Tm
+(`hashtags` | Grouped **big** / **mid** / **niche** plus short reasoning) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 628.0 Tm
+(`best_posting_time_suggestion` | Experiment-oriented timing \(not claimed as proven optimal\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 617.0 Tm
+(`estimated_duration_seconds` | Target length) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 606.0 Tm
+(`difficulty` | `easy` / `medium` / `hard`) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 595.0 Tm
+(`references` | Citations to shortcodes, metrics, questionnaire answers, memory facts) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 572.0 Tm
+(How ideas are grounded) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 551.0 Tm
+(? Creator reels analysis \(hooks, CTAs, formats that worked for *you*\)) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 539.0 Tm
+(? Influencer comparison \(transferable patterns ? not copycat scripts\)) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 527.0 Tm
+(? Deep dive \(structure / pacing\) when available) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 515.0 Tm
+(? Questionnaire \(niche, audience, goals, camera limits, CTA preference, language\)) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 503.0 Tm
+(? Durable memory \(liked/used/posted feedback, corrections\)) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 483.0 Tm
+(Also available inside GET /audits/{id}/result ? audit.content_ideas[0..2] with matching) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 470.0 Tm
+(content_idea_ids.) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 449.0 Tm
+(Related APIs) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 428.0 Tm
+(? POST /content-ideas/{id}/feedback ? liked / used / posted ? writes durable memory) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 416.0 Tm
+(? POST /content-ideas/{id}/regenerate ? rewrite one idea with an instruction; returns) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 404.0 Tm
+(updated ContentPiece) Tj
+/Helvetica 9.0 Tf
+1 0 0 1 54.0 384.0 Tm
+(______________________________________________________________________________) Tj
+/Helvetica-Bold 13.0 Tf
+1 0 0 1 54.0 350.0 Tm
+(6. Complete API catalog \(Postman collection\)) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 313.0 Tm
+(0. Ops) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 285.0 Tm
+(Method | Path | Feature) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 274.0 Tm
+(GET | `/health` | Liveness) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 263.0 Tm
+(GET | `/ready` | Readiness \(DB/Redis\)) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 232.0 Tm
+(1. Auth \(Instagram OAuth\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 204.0 Tm
+(Method | Path | Feature / response) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 193.0 Tm
+(POST | `/api/v1/auth/connect` | `{session_id, authorization_url, username}` ? open URL in) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 182.0 Tm
+(browser) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 171.0 Tm
+(GET | `/api/v1/auth/session/{session_id}` | One-time claim ? `{access_token, refresh_token,) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 160.0 Tm
+(token_type, username}`) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 149.0 Tm
+(POST | `/api/v1/auth/refresh` | Rotate refresh token) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 138.0 Tm
+(GET | `/api/v1/me` | `{id, username, instagram_connected, instagram_username}`) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 107.0 Tm
+(2. Instagram) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 79.0 Tm
+(Method | Path | Feature) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 68.0 Tm
+(GET | `/api/v1/instagram/account` | Safe profile snapshot + token expiry \(never returns IG) Tj
+/Helvetica 8 Tf
+1 0 0 1 54.0 28 Tm
+(LLM Model Working and Responses  |  Page 5 of 8) Tj
+ET
+endstream
+endobj
+9 0 obj
+<< /Length 4329 >>
+stream
+BT
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 738.0 Tm
+(token\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 727.0 Tm
+(GET | `/api/v1/instagram/connect` | Reconnect OAuth while already logged in) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 716.0 Tm
+(DELETE | `/api/v1/instagram/disconnect` | Purge IG-derived data) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 693.0 Tm
+(*\(Also implemented for Meta compliance: deauthorize + data-deletion signed callbacks.\)*) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 664.0 Tm
+(3. Influencers) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 636.0 Tm
+(Method | Path | Feature) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 625.0 Tm
+(GET | `/api/v1/influencers` | List saved influencers \(max 3\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 614.0 Tm
+(POST | `/api/v1/influencers` | Add by username ? job validates public profile) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 603.0 Tm
+(POST | `/api/v1/influencers/{id}/analyze` | Full profile + reels + comments + LLM comparison) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 592.0 Tm
+(DELETE | `/api/v1/influencers/{id}` | Remove saved influencer) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 581.0 Tm
+(GET | `/api/v1/analysis/{job_id}` | Poll any analysis job) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 550.0 Tm
+(4. Questionnaire) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 522.0 Tm
+(Method | Path | Feature) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 511.0 Tm
+(GET | `/api/v1/questionnaire/schema` | Form schema for UI) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 500.0 Tm
+(GET | `/api/v1/questionnaire` | Saved answers) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 489.0 Tm
+(PUT | `/api/v1/questionnaire` | Save niche, audience, goals, camera boundaries, CTA preference,) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 478.0 Tm
+(output language ? queues memory update) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 447.0 Tm
+(5. Analysis building blocks) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 419.0 Tm
+(Method | Path | Feature) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 408.0 Tm
+(POST | `/api/v1/analysis/profile` | Creator profile analysis job) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 397.0 Tm
+(POST | `/api/v1/analysis/reels` | Creator reels \(limit 1?10\) + transcripts + LLM breakdowns) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 386.0 Tm
+(POST | `/api/v1/deep-dive` | Deep structural analysis of selected reels) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 375.0 Tm
+(GET | `/api/v1/analysis/{job_id}` | Unified poll) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 344.0 Tm
+(6. Audit \(main pipeline\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 316.0 Tm
+(Method | Path | Feature) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 305.0 Tm
+(POST | `/api/v1/audits` | Start 7-step audit; optional `wait_for_questionnaire`,) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 294.0 Tm
+(`force_refresh`) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 283.0 Tm
+(GET | `/api/v1/audits` | History) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 272.0 Tm
+(GET | `/api/v1/audits/{id}` | Step progress + warnings + costs) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 261.0 Tm
+(GET | `/api/v1/audits/{id}/result` | Full audit JSON + 3 content idea IDs) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 250.0 Tm
+(GET | `/api/v1/audits/{id}/export?format=json\\ | md` | Export) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 239.0 Tm
+(POST | `/api/v1/audits/{id}/cancel` | Cancel) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 228.0 Tm
+(GET | `/api/v1/audits/{id}/stream` | Authenticated SSE progress) Tj
+/Helvetica-Bold 11.0 Tf
+1 0 0 1 54.0 197.0 Tm
+(7. Content ideas & memory) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 169.0 Tm
+(Method | Path | Feature) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 158.0 Tm
+(POST | `/api/v1/recommendations` | **Generate 3 full ContentPieces** from analysis + memory) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 147.0 Tm
+(GET | `/api/v1/analysis/{job_id}` | Poll recommendations result) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 136.0 Tm
+(POST | `/api/v1/content-ideas/{id}/feedback` | Feedback ? memory) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 125.0 Tm
+(POST | `/api/v1/content-ideas/{id}/regenerate` | Rewrite one idea) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 114.0 Tm
+(GET | `/api/v1/memory` | List durable facts) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 103.0 Tm
+(GET | `/api/v1/memory/summary` | Rolling summary) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 92.0 Tm
+(PATCH | `/api/v1/memory/{id}` | Correct a fact) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 81.0 Tm
+(DELETE | `/api/v1/memory/{id}` | Delete fact + rebuild summary) Tj
+/Helvetica 8 Tf
+1 0 0 1 54.0 28 Tm
+(LLM Model Working and Responses  |  Page 6 of 8) Tj
+ET
+endstream
+endobj
+10 0 obj
+<< /Length 3931 >>
+stream
+BT
+/Helvetica 9.0 Tf
+1 0 0 1 54.0 738.0 Tm
+(______________________________________________________________________________) Tj
+/Helvetica-Bold 13.0 Tf
+1 0 0 1 54.0 704.0 Tm
+(7. Job response envelope \(all async APIs\)) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 671.0 Tm
+({) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 661.0 Tm
+("id": "uuid",) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 651.0 Tm
+("kind": "influencer | reels | deep_dive | audit | recommendations | ...",) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 641.0 Tm
+("status": "queued | running | completed | failed | cancelled | waiting_questionnaire",) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 631.0 Tm
+("steps": { "STEP_NAME": { "status": "completed", "attempts": 1, "progress": 100 } },) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 621.0 Tm
+("warnings": [],) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 611.0 Tm
+("cost_totals": {) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 601.0 Tm
+("llm_tokens": 0,) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 591.0 Tm
+("unpriced_calls": 0,) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 581.0 Tm
+("llm_reported_usd": 0.0) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 571.0 Tm
+(},) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 561.0 Tm
+("result": null) Tj
+/Courier 7.5 Tf
+1 0 0 1 60.0 551.0 Tm
+(}) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 529.0 Tm
+(When status is completed, result holds the kind-specific payload \(influencer comparison,) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 516.0 Tm
+(content ideas, audit context, etc.\).) Tj
+/Helvetica 9.0 Tf
+1 0 0 1 54.0 495.0 Tm
+(______________________________________________________________________________) Tj
+/Helvetica-Bold 13.0 Tf
+1 0 0 1 54.0 461.0 Tm
+(8. LLM model working model) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 432.0 Tm
+(? Scrape / Graph ? fetch structured observations) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 420.0 Tm
+(? Normalize ? strip CDN noise; empty transcripts ? caption-only mode) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 408.0 Tm
+(? Metrics ? deterministic stats for ranking evidence) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 396.0 Tm
+(? Prompt + schema ? task-specific prompt \(analysis, deep_dive, audit, recommendations,) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 384.0 Tm
+(memory, regenerate\) with strict JSON schema) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 372.0 Tm
+(? OpenRouter generation ? validated against Pydantic models; repair loop if invalid) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 360.0 Tm
+(? Persist ? audit_runs, reels, content_ideas, user_memories, cost rows) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 348.0 Tm
+(? Reuse ? within 7 days, skip repeat Apify/LLM for the same step unless force_refresh) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 328.0 Tm
+(Models are configured via env \(MODEL_ANALYSIS, MODEL_AUDIT, MODEL_MEMORY\). Embeddings for) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 315.0 Tm
+(memory retrieval are optional \(EMBEDDINGS_ENABLED\).) Tj
+/Helvetica 9.0 Tf
+1 0 0 1 54.0 294.0 Tm
+(______________________________________________________________________________) Tj
+/Helvetica-Bold 13.0 Tf
+1 0 0 1 54.0 260.0 Tm
+(9. Meta vs Apify \(clarity for reviewers\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 227.0 Tm
+(Capability | Provider) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 216.0 Tm
+(Login / token refresh / connected `/me` profile | **Meta**) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 205.0 Tm
+(Public influencer profile scrape | **Apify**) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 194.0 Tm
+(Reels metadata, transcripts, comments samples | **Apify**) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 183.0 Tm
+(Insights API / publishing / messaging | **Not used**) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 160.0 Tm
+(Meta scopes in use: instagram_business_basic \(insights scope optional flag, default off\).) Tj
+/Helvetica 9.0 Tf
+1 0 0 1 54.0 139.0 Tm
+(______________________________________________________________________________) Tj
+/Helvetica-Bold 13.0 Tf
+1 0 0 1 54.0 105.0 Tm
+(10. Limits & quality notes) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 76.0 Tm
+(? Max 3 saved influencers; typically ?10 reels per analyze) Tj
+/Helvetica 8 Tf
+1 0 0 1 54.0 28 Tm
+(LLM Model Working and Responses  |  Page 7 of 8) Tj
+ET
+endstream
+endobj
+11 0 obj
+<< /Length 1239 >>
+stream
+BT
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 738.0 Tm
+(? Shares may be null without paid Apify shares add-on) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 726.0 Tm
+(? Missing transcripts ? caption-only analysis with explicit limitations) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 714.0 Tm
+(? Daily quotas: audits and non-audit jobs \(UTC\)) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 62.0 702.0 Tm
+(? Evidence-first: LLM claims must cite shortcodes, metrics, questionnaire, or memory) Tj
+/Helvetica 9.0 Tf
+1 0 0 1 54.0 682.0 Tm
+(______________________________________________________________________________) Tj
+/Helvetica-Bold 13.0 Tf
+1 0 0 1 54.0 648.0 Tm
+(11. Document control) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 615.0 Tm
+(Item | Value) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 604.0 Tm
+(Title | LLM Model Working and Responses) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 593.0 Tm
+(System | Instagram Creator Audit API \(Pivot LLM Model\)) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 582.0 Tm
+(Sources | Postman collection, OpenAPI/docs, live influencer analyze payloads) Tj
+/Helvetica 8.0 Tf
+1 0 0 1 54.0 571.0 Tm
+(Output | PDF brief for stakeholders) Tj
+/Helvetica 9.5 Tf
+1 0 0 1 54.0 548.0 Tm
+(*End of brief.*) Tj
+/Helvetica 8 Tf
+1 0 0 1 54.0 28 Tm
+(LLM Model Working and Responses  |  Page 8 of 8) Tj
+ET
+endstream
+endobj
+12 0 obj
+<< /Type /Page /Parent 20 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /Helvetica 1 0 R /Helvetica-Bold 2 0 R /Courier 3 0 R >> >> >> >>
+endobj
+13 0 obj
+<< /Type /Page /Parent 20 0 R /MediaBox [0 0 612 792] /Contents 5 0 R /Resources << /Font << /Helvetica 1 0 R /Helvetica-Bold 2 0 R /Courier 3 0 R >> >> >> >>
+endobj
+14 0 obj
+<< /Type /Page /Parent 20 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /Helvetica 1 0 R /Helvetica-Bold 2 0 R /Courier 3 0 R >> >> >> >>
+endobj
+15 0 obj
+<< /Type /Page /Parent 20 0 R /MediaBox [0 0 612 792] /Contents 7 0 R /Resources << /Font << /Helvetica 1 0 R /Helvetica-Bold 2 0 R /Courier 3 0 R >> >> >> >>
+endobj
+16 0 obj
+<< /Type /Page /Parent 20 0 R /MediaBox [0 0 612 792] /Contents 8 0 R /Resources << /Font << /Helvetica 1 0 R /Helvetica-Bold 2 0 R /Courier 3 0 R >> >> >> >>
+endobj
+17 0 obj
+<< /Type /Page /Parent 20 0 R /MediaBox [0 0 612 792] /Contents 9 0 R /Resources << /Font << /Helvetica 1 0 R /Helvetica-Bold 2 0 R /Courier 3 0 R >> >> >> >>
+endobj
+18 0 obj
+<< /Type /Page /Parent 20 0 R /MediaBox [0 0 612 792] /Contents 10 0 R /Resources << /Font << /Helvetica 1 0 R /Helvetica-Bold 2 0 R /Courier 3 0 R >> >> >> >>
+endobj
+19 0 obj
+<< /Type /Page /Parent 20 0 R /MediaBox [0 0 612 792] /Contents 11 0 R /Resources << /Font << /Helvetica 1 0 R /Helvetica-Bold 2 0 R /Courier 3 0 R >> >> >> >>
+endobj
+20 0 obj
+<< /Type /Pages /Kids [12 0 R 13 0 R 14 0 R 15 0 R 16 0 R 17 0 R 18 0 R 19 0 R] /Count 8 >>
+endobj
+21 0 obj
+<< /Type /Catalog /Pages 20 0 R >>
+endobj
+xref
+0 22
+0000000000 65535 f 
+0000000015 00000 n 
+0000000085 00000 n 
+0000000160 00000 n 
+0000000228 00000 n 
+0000004439 00000 n 
+0000008951 00000 n 
+0000013630 00000 n 
+0000017443 00000 n 
+0000021857 00000 n 
+0000026238 00000 n 
+0000030222 00000 n 
+0000031514 00000 n 
+0000031689 00000 n 
+0000031864 00000 n 
+0000032039 00000 n 
+0000032214 00000 n 
+0000032389 00000 n 
+0000032564 00000 n 
+0000032740 00000 n 
+0000032916 00000 n 
+0000033024 00000 n 
+trailer
+<< /Size 22 /Root 21 0 R >>
+startxref
+33075
+%%EOF
