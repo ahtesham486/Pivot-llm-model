@@ -66,8 +66,8 @@ app = FastAPI(
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[s.frontend_url] if s.frontend_url else [],
-    allow_credentials=True,
+    allow_origins=[s.frontend_url] if s.frontend_url and s.frontend_url != "*" else (["*"] if s.frontend_url == "*" else []),
+    allow_credentials=bool(s.frontend_url and s.frontend_url != "*"),
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Idempotency-Key"],
     expose_headers=["X-Request-ID"],

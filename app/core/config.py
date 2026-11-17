@@ -61,6 +61,9 @@ class Settings(BaseSettings):
     analysis_reuse_days: int = Field(default=7, ge=1, le=90)
     max_influencers: int = Field(default=3, ge=1, le=3)
     max_reels_per_influencer: int = Field(default=10, ge=1, le=10)
+    # Number of the creator's own newest posts admitted for full analysis.
+    # Keep this separate from the influencer/leader reel limit.
+    max_owner_content: int = Field(default=50, ge=1, le=100)
     daily_audit_limit: int = 3
     # Local/demo default is generous so analysis + Daily 3 + AI rewrite can finish.
     daily_job_limit: int = 200
@@ -68,6 +71,9 @@ class Settings(BaseSettings):
     daily_regeneration_limit: int = Field(default=50, ge=1, le=1000)
     deep_dive_count: int = Field(default=3, ge=1, le=3)
     influencer_suggestions_enabled: bool = False
+    llm_provider: Literal["openai", "openrouter"] = "openrouter"
+    openai_api_key: SecretStr = SecretStr("")
+    openai_base_url: str = "https://api.openai.com/v1"
     openrouter_api_key: SecretStr = SecretStr("")
     # Prefer fast free models for demo latency; fall back when a free pool is busy.
     model_analysis: str = "nvidia/nemotron-3.5-super-vl:free"
@@ -106,7 +112,7 @@ class Settings(BaseSettings):
                 raise ValueError("Set a random APP_SECRET_KEY with at least 32 characters")
             if not self.fernet_key.get_secret_value():
                 raise ValueError("FERNET_KEY is required in production")
-            if self.frontend_url and not self.frontend_url.startswith("https://"):
+            if self.frontend_url and self.frontend_url != "*" and not self.frontend_url.startswith("https://"):
                 raise ValueError("Production FRONTEND_URL must use HTTPS")
         if self.embedding_dimensions != 1536:
             raise ValueError("Vector migration requires 1536 dimensions")
