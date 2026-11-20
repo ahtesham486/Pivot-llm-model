@@ -161,11 +161,17 @@ class Settings(BaseSettings):
             if not self.fernet_key.get_secret_value():
                 raise ValueError("FERNET_KEY is required in production")
             for origin in self.frontend_origins:
-                if origin != "*" and not origin.startswith("https://"):
-                    raise ValueError(
-                        "Production FRONTEND_URL entries must use HTTPS "
-                        "(comma-separate multiple origins)"
-                    )
+                if origin == "*":
+                    continue
+                if origin.startswith("https://"):
+                    continue
+                # Local Flutter (e.g. localhost:5000) may call a hosted API.
+                if origin.startswith(("http://localhost:", "http://127.0.0.1:")):
+                    continue
+                raise ValueError(
+                    "Production FRONTEND_URL entries must use HTTPS "
+                    "(http://localhost / http://127.0.0.1 allowed for local clients)"
+                )
         if self.embedding_dimensions != 1536:
             raise ValueError("Vector migration requires 1536 dimensions")
         return self
