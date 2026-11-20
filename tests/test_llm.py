@@ -36,6 +36,7 @@ async def test_fallback_outage_does_not_retry_exhausted_invalid_output(monkeypat
 @respx.mock
 async def test_repair_preserves_reasoning_and_auth(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "fake-key")
+    monkeypatch.setenv("LLM_PROVIDER", "openrouter")
     monkeypatch.setenv("LLM_REASONING_ENABLED", "false")
     get_settings.cache_clear()
     reasoning = [{"type": "reasoning.encrypted", "data": "opaque"}]

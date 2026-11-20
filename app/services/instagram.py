@@ -98,17 +98,37 @@ class InstagramService:
         return_coro = redis.set(f"oauth:{claims['jti']}", subject, ex=600)
         return state, return_coro
 
-    async def authorization_url(self, user_id, redis):
+    async def authorization_url(self, user_id, redis, frontend_origin: str | None = None):
         state, store = self._authorize(user_id, redis)
         await store
+        await self._store_frontend_origin(state, redis, frontend_origin)
         return self._authorize_link(state)
 
-    async def start_login(self, redis, username: str):
+    async def start_login(self, redis, username: str, frontend_origin: str | None = None):
         session_id = uid()
         state, store = self._authorize(session_id, redis)
         await store
         await redis.set(f"oauth_session:{session_id}", username.lower(), ex=600)
+        await self._store_frontend_origin(state, redis, frontend_origin)
         return session_id, self._authorize_link(state)
+
+    async def _store_frontend_origin(self, state, redis, frontend_origin: str | None):
+        if not frontend_origin:
+            return
+        claims = decode(state, "oauth")
+        await redis.set(f"oauth_frontend:{claims['jti']}", frontend_origin.rstrip("/"), ex=600)
+
+    async def pop_frontend_origin(self, state, redis) -> str | None:
+        if not state:
+            return None
+        try:
+            claims = decode(state, "oauth")
+        except Exception:
+            return None
+        value = await redis.getdel(f"oauth_frontend:{claims['jti']}")
+        if isinstance(value, bytes):
+            value = value.decode()
+        return value
 
     def _authorize_link(self, state):
         scopes = ["instagram_business_basic"]

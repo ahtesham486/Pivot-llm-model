@@ -67,11 +67,21 @@ class DeletionStatus(BaseModel):
 
 
 @router.get("/connect", response_model=ConnectionURL)
-async def connect(user: CurrentUser, request: Request):
-    """Reconnect Instagram while already logged in."""
+async def connect(
+    user: CurrentUser, request: Request, frontend_origin: str | None = None
+):
+    """Reconnect Instagram while already logged in.
+
+    Optional `frontend_origin` (or the browser Origin header) must match an
+    entry in FRONTEND_URL so OAuth can return to localhost or the live app.
+    """
+    s = get_settings()
+    origin = s.resolve_frontend_origin(
+        origin_header=request.headers.get("origin"), explicit=frontend_origin
+    )
     return {
         "authorization_url": await InstagramService().authorization_url(
-            user.id, request.app.state.redis
+            user.id, request.app.state.redis, frontend_origin=origin or None
         )
     }
 
@@ -89,6 +99,12 @@ async def callback(request: Request, db: DB, state: str = "", code: str = "", er
     session_id = None
     username = None
     sync_mode = "bootstrap"
+    # Prefer the origin captured when Connect started (localhost vs live).
+    frontend = (
+        await service.pop_frontend_origin(state, request.app.state.redis)
+        if state
+        else None
+    ) or s.primary_frontend_url
     try:
         if error:
             raise AppError("OAUTH_DENIED", "Instagram authorization was denied")
@@ -131,7 +147,7 @@ async def callback(request: Request, db: DB, state: str = "", code: str = "", er
         await db.rollback()
         reason = exc.code if isinstance(exc, AppError) else "IG_ALREADY_CONNECTED"
         message = exc.message if isinstance(exc, AppError) else "Instagram account already linked"
-        if not s.frontend_url:
+        if not frontend:
             return HTMLResponse(
                 f"<h1>Instagram connection failed</h1><p>{escape(reason)}</p>"
                 f"<p>{escape(message)}</p>"
@@ -141,7 +157,7 @@ async def callback(request: Request, db: DB, state: str = "", code: str = "", er
                 status_code=400,
             )
         return RedirectResponse(
-            f"{s.frontend_url}/connect/error?reason={quote(reason)}", status_code=303
+            f"{frontend}/connect/error?reason={quote(reason)}", status_code=303
         )
     from app.services.ingestion import IngestionService
 
@@ -154,19 +170,19 @@ async def callback(request: Request, db: DB, state: str = "", code: str = "", er
     except Exception:
         await db.rollback()
     if session_id:
-        if not s.frontend_url:
+        if not frontend:
             return _success_html(username or "", session_id)
         return RedirectResponse(
-            f"{s.frontend_url}/connect/success?session_id={quote(session_id)}",
+            f"{frontend}/connect/success?session_id={quote(session_id)}",
             status_code=303,
         )
-    if not s.frontend_url:
+    if not frontend:
         return HTMLResponse(
             "<h1>Instagram connected</h1>"
             f"<p>Account @{escape(username or '')} is linked.</p>"
             "<p><a href='http://127.0.0.1:8000/docs'>Open API docs</a></p>"
         )
-    return RedirectResponse(f"{s.frontend_url}/connect/success", status_code=303)
+    return RedirectResponse(f"{frontend}/connect/success", status_code=303)
 
 
 @router.get("/account", response_model=AccountView)

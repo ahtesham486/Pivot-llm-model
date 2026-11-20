@@ -23,6 +23,9 @@ from app.models.entities import Base, InstagramAccount, User, now
 async def harness(monkeypatch):
     monkeypatch.setenv("FERNET_KEY", Fernet.generate_key().decode())
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    # Unit tests retain the deterministic OpenRouter mock transport. Runtime
+    # uses the provider selected in the local .env (OpenAI for the demo).
+    monkeypatch.setenv("LLM_PROVIDER", "openrouter")
     get_settings.cache_clear()
     postgres_url = os.getenv("TEST_ENGINE_DATABASE_URL")
     test_schema = None

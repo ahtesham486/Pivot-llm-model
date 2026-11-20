@@ -401,7 +401,7 @@ class Pipeline:
 
         reels = await self.scraper.get_recent_reels(
             profile["username"],
-            self.run.context.get("limit", 50),
+            self.run.context.get("limit", self.s.max_owner_content),
             with_transcripts=True,
         )
         await self.save_reels(reels, "self")
@@ -459,8 +459,26 @@ class Pipeline:
             # across concurrent tasks; provider-only concurrency belongs in adapters.
             profile = await self.scraper.get_profile(item.username)
             reels = await self.scraper.get_recent_reels(
-                item.username, self.s.max_reels_per_influencer, with_transcripts=True
+                item.username,
+                min(
+                    self.s.apify_max_results,
+                    max(self.s.max_reels_per_influencer * 3, self.s.max_reels_per_influencer),
+                ),
+                with_transcripts=True,
             )
+            # Pinned items are profile decoration, not representative recent
+            # leader content. Providers may expose either normalized or raw
+            # pin flags; exclude both forms before the configured limit is
+            # consumed.
+            reels = [
+                reel
+                for reel in reels
+                if not bool(
+                    getattr(reel, "is_pinned", False)
+                    or getattr(reel, "isPinned", False)
+                    or (isinstance(reel, dict) and (reel.get("is_pinned") or reel.get("isPinned")))
+                )
+            ][: self.s.max_reels_per_influencer]
             return item.username, profile, reels
 
         # Scrape each saved influencer concurrently (profile + reels in parallel).

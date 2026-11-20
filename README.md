@@ -19,7 +19,7 @@ python -m scripts.init_env
 docker compose up --build -d
 ```
 
-The `migrate` service applies Alembic before API/worker startup. Open [Swagger UI](http://localhost:8000/docs), [ReDoc](http://localhost:8000/redoc), [health](http://localhost:8000/health) and [readiness](http://localhost:8000/ready). Set `FRONTEND_URL` to the frontend's exact origin, without a trailing slash. The initial image download can take longer than ten minutes on a slow connection.
+The `migrate` service applies Alembic before API/worker startup. Open [Swagger UI](http://localhost:8000/docs), [ReDoc](http://localhost:8000/redoc), [health](http://localhost:8000/health) and [readiness](http://localhost:8000/ready). Set `FRONTEND_URL` to the frontend origin(s) without a trailing slash. Comma-separate multiple (e.g. `http://localhost:5000,https://your-app.web.app`) so local and live frontends both work; OAuth returns to the Origin that started Connect. The initial image download can take longer than ten minutes on a slow connection.
 
 For a host development server, start only infrastructure, then migrate and run two terminals:
 
@@ -44,7 +44,7 @@ The local initializer generates `APP_SECRET_KEY` and `FERNET_KEY` without printi
 | `META_REDIRECT_URI` | Exact HTTPS callback registered with Meta |
 | `APIFY_TOKEN` | Apify API token with actor execution access |
 | `OPENROUTER_API_KEY` | Your replacement OpenRouter key |
-| `FRONTEND_URL` | Frontend origin, e.g. `http://localhost:3000` |
+| `FRONTEND_URL` | Frontend origin(s), comma-separated, e.g. `http://localhost:5000,https://app.web.app` |
 | `PUBLIC_API_URL` | Public backend origin used for deletion status links |
 | `DATABASE_URL` | Host PostgreSQL async URL; Compose overrides it internally |
 | `REDIS_URL` | Host Redis URL; Compose overrides it internally |

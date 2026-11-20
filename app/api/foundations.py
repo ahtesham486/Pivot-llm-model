@@ -185,7 +185,7 @@ async def adapters(db: DB):
     return {
         "adapters": [
             {
-                "id": "openrouter",
+                "id": settings.llm_provider,
                 "workloads": [
                     "analysis",
                     "vision",
@@ -195,7 +195,13 @@ async def adapters(db: DB):
                     "memory",
                     "embedding",
                 ],
-                "configured": bool(settings.openrouter_api_key.get_secret_value()),
+                "configured": bool(
+                    (
+                        settings.openai_api_key
+                        if settings.llm_provider == "openai"
+                        else settings.openrouter_api_key
+                    ).get_secret_value()
+                ),
             },
             {
                 "id": "apify",

@@ -163,14 +163,28 @@ class LLMClient:
             run = await self.db.get(AuditRun, self.run_id, populate_existing=True)
             if not run or run.user_id != self.user_id or run.status == "cancelled":
                 raise AppError("JOB_CANCELLED", "Job no longer permits provider work", 409)
-        if not self.settings.openrouter_api_key.get_secret_value():
-            raise AppError("CONFIGURATION_ERROR", "OPENROUTER_API_KEY is not configured", 503)
-        headers = {
-            "Authorization": "Bearer " + self.settings.openrouter_api_key.get_secret_value(),
-            "Content-Type": "application/json",
-            "HTTP-Referer": self.settings.public_api_url or "http://localhost:8000",
-            "X-Title": "Pivot Creator Audit",
-        }
+        if self.settings.llm_provider == "openai":
+            api_key = self.settings.openai_api_key.get_secret_value()
+            base_url = self.settings.openai_base_url.rstrip("/")
+        else:
+            api_key = self.settings.openrouter_api_key.get_secret_value()
+            base_url = "https://openrouter.ai/api/v1"
+        if not api_key:
+            raise AppError(
+                "CONFIGURATION_ERROR",
+                "OPENAI_API_KEY is not configured"
+                if self.settings.llm_provider == "openai"
+                else "OPENROUTER_API_KEY is not configured",
+                503,
+            )
+        headers = {"Authorization": "Bearer " + api_key, "Content-Type": "application/json"}
+        if self.settings.llm_provider == "openrouter":
+            headers.update(
+                {
+                    "HTTP-Referer": self.settings.public_api_url or "http://localhost:8000",
+                    "X-Title": "Pivot Creator Audit",
+                }
+            )
         timeout = httpx.Timeout(self.settings.llm_timeout_seconds, connect=30.0)
         last_error: Exception | None = None
         self.transport_attempts = 0
@@ -179,7 +193,7 @@ class LLMClient:
             try:
                 async with httpx.AsyncClient(timeout=timeout) as client:
                     response = await (self.client or client).post(
-                        "https://openrouter.ai/api/v1/" + endpoint, headers=headers, json=payload
+                        base_url + "/" + endpoint.lstrip("/"), headers=headers, json=payload
                     )
                 if response.status_code in {429, 500, 502, 503, 504} and attempt < 2:
                     retry_after = response.headers.get("Retry-After")
@@ -342,7 +356,8 @@ class LLMClient:
                     "max_tokens": self.settings.llm_max_tokens,
                     "response_format": {"type": "json_object"},
                 }
-                payload["reasoning"] = {"enabled": self.settings.llm_reasoning_enabled}
+                if self.settings.llm_provider == "openrouter":
+                    payload["reasoning"] = {"enabled": self.settings.llm_reasoning_enabled}
                 if self.settings.llm_structured_outputs:
                     payload["response_format"] = {
                         "type": "json_schema",
@@ -352,7 +367,8 @@ class LLMClient:
                             "schema": contract,
                         },
                     }
-                    payload["provider"] = {"require_parameters": True}
+                    if self.settings.llm_provider == "openrouter":
+                        payload["provider"] = {"require_parameters": True}
                 started = perf_counter()
                 try:
                     response = await self.request("chat/completions", payload)

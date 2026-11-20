@@ -7,9 +7,15 @@ from app import main
 @pytest.mark.parametrize("trusted", [True, False])
 async def test_unexpected_failure_is_readable_only_by_the_trusted_frontend(monkeypatch, trusted):
     monkeypatch.setattr(
-        main, "s", main.s.model_copy(update={"frontend_url": "http://127.0.0.1:3000"})
+        main,
+        "s",
+        main.s.model_copy(
+            update={
+                "frontend_url": "http://localhost:5000,https://pivot-9f562.web.app",
+            }
+        ),
     )
-    origin = "http://127.0.0.1:3000" if trusted else "https://untrusted.example"
+    origin = "http://localhost:5000" if trusted else "https://untrusted.example"
     request = Request(
         {
             "type": "http",
@@ -22,5 +28,5 @@ async def test_unexpected_failure_is_readable_only_by_the_trusted_frontend(monke
     assert response.status_code == 500
     assert b"private exception detail" not in response.body
     assert response.headers.get("access-control-allow-origin") == (
-        "http://127.0.0.1:3000" if trusted else None
+        "http://localhost:5000" if trusted else None
     )

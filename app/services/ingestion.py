@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import owned
+from app.core.config import get_settings
 from app.core.errors import AppError, ScrapeError
 from app.core.security import cipher
 from app.models.engine import (
@@ -316,7 +317,11 @@ class IngestionService:
         ) and (bool(native) or not rows)
         lookup = {p.media_id: p for p in rows}
         unseen = [(p, t) for p, t in timed if str(p["id"]) not in lookup]
-        admitted = {str(p["id"]) for p, t in (timed[:50] if first else unseen[:50])}
+        owner_limit = get_settings().max_owner_content
+        admitted = {
+            str(p["id"])
+            for p, t in (timed[:owner_limit] if first else unseen[:owner_limit])
+        }
         new, changed, restored, removed = [], [], [], []
         admission_rows = []
         for post, published in timed:
@@ -477,8 +482,10 @@ class IngestionService:
             "restored_posts": len(restored),
             "removed_posts": len(removed),
             "metadata_observed": len(timed),
-            "analysis_limit": 50,
-            "metadata_overflow": max(0, len(unseen if not first else timed) - 50),
+            "analysis_limit": owner_limit,
+            "metadata_overflow": max(
+                0, len(unseen if not first else timed) - owner_limit
+            ),
             "content_changed_at": instant.isoformat()
             if new or changed or removed or restored
             else state.data.get("content_changed_at"),

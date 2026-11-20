@@ -11,6 +11,9 @@ class Settings(BaseSettings):
     environment: str = "development"
     database_url: str = "postgresql+asyncpg://audit:audit@localhost:5432/audit"
     redis_url: str = "redis://localhost:6379/0"
+    # Comma-separated origins allowed for CORS + OAuth return, e.g.
+    # http://localhost:5000,https://pivot-9f562.web.app
+    # First origin is the default redirect when the request has no Origin.
     frontend_url: str = "http://127.0.0.1:3000"
     public_api_url: str = "http://localhost:8000"
     fernet_key: SecretStr = SecretStr("")
@@ -100,6 +103,51 @@ class Settings(BaseSettings):
     def llm_fallback_list(self) -> list[str]:
         return [p.strip() for p in self.llm_model_fallbacks.split(",") if p.strip()]
 
+    @property
+    def frontend_origins(self) -> list[str]:
+        raw = (self.frontend_url or "").strip()
+        if not raw:
+            return []
+        if raw == "*":
+            return ["*"]
+        return [part.strip().rstrip("/") for part in raw.split(",") if part.strip()]
+
+    @property
+    def primary_frontend_url(self) -> str:
+        for origin in self.frontend_origins:
+            if origin != "*":
+                return origin
+        return ""
+
+    def is_trusted_frontend(self, origin: str | None) -> bool:
+        if not origin:
+            return False
+        allowed = self.frontend_origins
+        if not allowed:
+            return False
+        if allowed == ["*"]:
+            return True
+        return origin.rstrip("/") in allowed
+
+    def resolve_frontend_origin(
+        self, *, origin_header: str | None = None, explicit: str | None = None
+    ) -> str:
+        """Pick OAuth/CORS return origin from an allowlist.
+
+        Prefers an explicit query value, then the browser Origin header, then the
+        first configured FRONTEND_URL entry.
+        """
+        allowed = self.frontend_origins
+        if not allowed or allowed == ["*"]:
+            return self.primary_frontend_url
+        for candidate in (explicit, origin_header):
+            if not candidate:
+                continue
+            cleaned = candidate.strip().rstrip("/")
+            if cleaned in allowed:
+                return cleaned
+        return self.primary_frontend_url
+
     @model_validator(mode="after")
     def secure_production(self):
         if self.apify_memory_mb & (self.apify_memory_mb - 1):
@@ -112,8 +160,12 @@ class Settings(BaseSettings):
                 raise ValueError("Set a random APP_SECRET_KEY with at least 32 characters")
             if not self.fernet_key.get_secret_value():
                 raise ValueError("FERNET_KEY is required in production")
-            if self.frontend_url and self.frontend_url != "*" and not self.frontend_url.startswith("https://"):
-                raise ValueError("Production FRONTEND_URL must use HTTPS")
+            for origin in self.frontend_origins:
+                if origin != "*" and not origin.startswith("https://"):
+                    raise ValueError(
+                        "Production FRONTEND_URL entries must use HTTPS "
+                        "(comma-separate multiple origins)"
+                    )
         if self.embedding_dimensions != 1536:
             raise ValueError("Vector migration requires 1536 dimensions")
         return self

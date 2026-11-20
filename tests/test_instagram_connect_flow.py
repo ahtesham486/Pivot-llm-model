@@ -69,6 +69,34 @@ async def test_account_callback_returns_to_setup_and_queues_import(harness, monk
     assert setup["steps"][1]["complete"] is False
 
 
+async def test_oauth_callback_returns_to_origin_from_multi_frontend_url(harness, monkeypatch):
+    client, _, _ = harness
+    headers, _ = await register(client)
+    monkeypatch.setenv("META_APP_ID", "test-app")
+    monkeypatch.setenv(
+        "FRONTEND_URL",
+        "http://localhost:5000,https://pivot-9f562.web.app",
+    )
+    get_settings.cache_clear()
+
+    async def connected(self, db, user_id, code):
+        return await db.get(User, user_id), "skip"
+
+    monkeypatch.setattr("app.api.instagram.InstagramService.connect", connected)
+    r = await client.get(
+        "/api/v1/instagram/connect",
+        headers={**headers, "Origin": "https://pivot-9f562.web.app"},
+    )
+    state = parse_qs(urlparse(r.json()["authorization_url"]).query)["state"][0]
+    callback = await client.get(
+        "/api/v1/instagram/callback", params={"state": state, "code": "synthetic-code"}
+    )
+    assert callback.status_code == 303
+    assert callback.headers["location"].startswith(
+        "https://pivot-9f562.web.app/connect/success"
+    )
+
+
 async def test_new_user_takes_instagram_and_keeps_own_session(harness, monkeypatch):
     client, factory, _ = harness
     await register(client, "owner")

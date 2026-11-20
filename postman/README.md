@@ -2,6 +2,8 @@
 
 Import `Pivot-Engine.postman_collection.json` and one `Pivot-*.postman_environment.json` template. This is the canonical complete API inventory; legacy Instagram collections are retained for compatibility.
 
+**Flutter developers:** every request’s keys, Dart types, and possible values — [FLUTTER-API-GUIDE.md](FLUTTER-API-GUIDE.md) (regenerate with `python scripts/gen_flutter_api_guide.py`).
+
 Requests are ordered in 14 workflow folders. Branches are alternatives, not a script for sending every request. Replace placeholders, select a local/staging base URL, and run requests manually. Provider analysis may consume configured credits. Publishing, deletion, admin, and commercial mutations require deliberate review. Collection scripts never send requests, publish, scrape, or call a provider themselves.
 
 1. Register or log in; declared token responses populate environment access/refresh tokens.

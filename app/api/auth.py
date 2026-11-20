@@ -68,10 +68,19 @@ async def auth_limit(request):
 
 
 @router.post("/auth/connect", response_model=ConnectResponse, tags=["Auth"])
-async def connect_with_username(body: ConnectInput, request: Request):
+async def connect_with_username(
+    body: ConnectInput, request: Request, frontend_origin: str | None = None
+):
     """Start Instagram OAuth login/signup. No password — Meta is the identity provider."""
     await auth_limit(request)
-    session_id, url = await InstagramService().start_login(request.app.state.redis, body.username)
+    from app.core.config import get_settings
+
+    origin = get_settings().resolve_frontend_origin(
+        origin_header=request.headers.get("origin"), explicit=frontend_origin
+    )
+    session_id, url = await InstagramService().start_login(
+        request.app.state.redis, body.username, frontend_origin=origin or None
+    )
     return ConnectResponse(session_id=session_id, authorization_url=url, username=body.username)
 
 
