@@ -44,7 +44,8 @@ The local initializer generates `APP_SECRET_KEY` and `FERNET_KEY` without printi
 | `META_REDIRECT_URI` | Exact HTTPS callback registered with Meta |
 | `APIFY_TOKEN` | Apify API token with actor execution access |
 | `OPENROUTER_API_KEY` | Your replacement OpenRouter key |
-| `FRONTEND_URL` | Frontend origin(s), comma-separated, e.g. `http://localhost:5000,https://app.web.app` |
+| `FRONTEND_URL` | OAuth return origin(s), comma-separated, e.g. `http://localhost:5000,https://app.web.app` |
+| `CORS_ORIGINS` | Browser CORS allowlist; `*` allows all origins (recommended while integrating). Empty = same as `FRONTEND_URL` |
 | `PUBLIC_API_URL` | Public backend origin used for deletion status links |
 | `DATABASE_URL` | Host PostgreSQL async URL; Compose overrides it internally |
 | `REDIS_URL` | Host Redis URL; Compose overrides it internally |

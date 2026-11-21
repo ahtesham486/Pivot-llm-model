@@ -11,10 +11,12 @@ class Settings(BaseSettings):
     environment: str = "development"
     database_url: str = "postgresql+asyncpg://audit:audit@localhost:5432/audit"
     redis_url: str = "redis://localhost:6379/0"
-    # Comma-separated origins allowed for CORS + OAuth return, e.g.
+    # Comma-separated origins for OAuth return redirects, e.g.
     # http://localhost:5000,https://pivot-9f562.web.app
     # First origin is the default redirect when the request has no Origin.
     frontend_url: str = "http://127.0.0.1:3000"
+    # CORS allowlist. Empty = same as FRONTEND_URL. Set to * to allow every origin.
+    cors_origins: str = ""
     public_api_url: str = "http://localhost:8000"
     fernet_key: SecretStr = SecretStr("")
     meta_app_id: str = ""
@@ -103,14 +105,24 @@ class Settings(BaseSettings):
     def llm_fallback_list(self) -> list[str]:
         return [p.strip() for p in self.llm_model_fallbacks.split(",") if p.strip()]
 
+    @staticmethod
+    def _split_origins(raw: str) -> list[str]:
+        value = (raw or "").strip()
+        if not value:
+            return []
+        if value == "*":
+            return ["*"]
+        return [part.strip().rstrip("/") for part in value.split(",") if part.strip()]
+
     @property
     def frontend_origins(self) -> list[str]:
-        raw = (self.frontend_url or "").strip()
-        if not raw:
-            return []
-        if raw == "*":
-            return ["*"]
-        return [part.strip().rstrip("/") for part in raw.split(",") if part.strip()]
+        return self._split_origins(self.frontend_url)
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        """Origins for browser CORS. CORS_ORIGINS=* allows all."""
+        explicit = self._split_origins(self.cors_origins)
+        return explicit if explicit else self.frontend_origins
 
     @property
     def primary_frontend_url(self) -> str:
@@ -122,23 +134,25 @@ class Settings(BaseSettings):
     def is_trusted_frontend(self, origin: str | None) -> bool:
         if not origin:
             return False
-        allowed = self.frontend_origins
+        allowed = self.cors_origin_list
         if not allowed:
             return False
-        if allowed == ["*"]:
+        if "*" in allowed:
             return True
         return origin.rstrip("/") in allowed
 
     def resolve_frontend_origin(
         self, *, origin_header: str | None = None, explicit: str | None = None
     ) -> str:
-        """Pick OAuth/CORS return origin from an allowlist.
+        """Pick OAuth return origin from FRONTEND_URL allowlist.
 
         Prefers an explicit query value, then the browser Origin header, then the
         first configured FRONTEND_URL entry.
         """
         allowed = self.frontend_origins
         if not allowed or allowed == ["*"]:
+            if origin_header and self.is_trusted_frontend(origin_header):
+                return origin_header.rstrip("/")
             return self.primary_frontend_url
         for candidate in (explicit, origin_header):
             if not candidate:

@@ -64,17 +64,20 @@ app = FastAPI(
         for code in (400, 401, 404, 409, 413, 422, 429, 500, 502, 503)
     },
 )
-_frontend_origins = s.frontend_origins
+_cors_origins = s.cors_origin_list
+_cors_allow_all = "*" in _cors_origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=(
-        ["*"]
-        if _frontend_origins == ["*"]
-        else _frontend_origins
-    ),
-    allow_credentials=bool(_frontend_origins and _frontend_origins != ["*"]),
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Idempotency-Key"],
+    allow_origins=["*"] if _cors_allow_all else _cors_origins,
+    # Browsers forbid Allow-Origin * together with credentials.
+    allow_credentials=bool(_cors_origins) and not _cors_allow_all,
+    allow_methods=["*"] if _cors_allow_all else ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["*"] if _cors_allow_all else [
+        "Authorization",
+        "Content-Type",
+        "X-Request-ID",
+        "Idempotency-Key",
+    ],
     expose_headers=["X-Request-ID"],
 )
 app.add_middleware(RequestBodyLimits)
@@ -129,12 +132,17 @@ async def unexpected_error(request, exc):
     # Preserve a trusted web client's ability to read the sanitized failure.
     headers = {}
     origin = request.headers.get("origin")
-    if s.is_trusted_frontend(origin):
-        headers = {
-            "Access-Control-Allow-Origin": origin.rstrip("/"),
-            "Access-Control-Allow-Credentials": "true",
-            "Vary": "Origin",
-        }
+    if origin and s.is_trusted_frontend(origin):
+        if "*" in s.cors_origin_list:
+            headers = {
+                "Access-Control-Allow-Origin": "*",
+            }
+        else:
+            headers = {
+                "Access-Control-Allow-Origin": origin.rstrip("/"),
+                "Access-Control-Allow-Credentials": "true",
+                "Vary": "Origin",
+            }
     return JSONResponse(
         {"error": {"code": "INTERNAL_ERROR", "message": "Request failed", "details": {}}},
         status_code=500,
