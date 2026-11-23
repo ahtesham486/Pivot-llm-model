@@ -370,16 +370,22 @@ class ApifyService:
         return [ReelNormalized.model_validate(item) for item in data]
 
     async def search(self, niche):
-        # Public discovery mode: user-search requires an Instagram-authenticated
-        # Apify session and returns provider 401s for token-only runs. Hashtag
-        # discovery works with the public actor and still yields profile details
-        # that the suggestion pipeline can rank.
+        # Profile search requires an authorized Instagram session. Hashtag/tag
+        # pages are deliberately not used because they are not leaders.
         tag = str(niche or "content").strip().lstrip("#").replace(" ", "")
+        raw_cookies = self.settings.apify_instagram_session_cookies.get_secret_value()
+        if not raw_cookies:
+            raise ScrapeError("Instagram discovery requires APIFY_INSTAGRAM_SESSION_COOKIES")
+        try:
+            cookies = json.loads(raw_cookies)
+        except json.JSONDecodeError as exc:
+            raise ScrapeError("APIFY_INSTAGRAM_SESSION_COOKIES must be valid JSON") from exc
         return await self.scrape(
             self.settings.apify_profile_actor,
             {
-                "search": f"#{tag}",
-                "searchType": "hashtag",
+                "search": tag,
+                "searchType": "user",
+                "sessionCookies": cookies,
                 "searchLimit": 15,
                 "resultsType": "details",
                 "resultsLimit": 15,

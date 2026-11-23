@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     metric_refresh_enabled: bool = True
     meta_webhook_verify_token: SecretStr = SecretStr("")
     apify_token: SecretStr = SecretStr("")
+    # JSON array copied from an authorized Instagram browser session. Kept in
+    # env only; never returned to clients or logged.
+    apify_instagram_session_cookies: SecretStr = SecretStr("")
     apify_profile_actor: str = "apify/instagram-scraper"
     apify_reel_actor: str = "apify/instagram-reel-scraper"
     apify_include_transcript: bool = True
