@@ -375,7 +375,7 @@ class ApifyService:
         tag = str(niche or "content").strip().lstrip("#").replace(" ", "")
         raw_cookies = self.settings.apify_instagram_session_cookies.get_secret_value()
         if not raw_cookies:
-            raise ScrapeError("Instagram discovery requires APIFY_INSTAGRAM_SESSION_COOKIES")
+            raise ScrapeError("No shared leader catalogue or authenticated discovery session configured")
         try:
             cookies = json.loads(raw_cookies)
         except json.JSONDecodeError as exc:

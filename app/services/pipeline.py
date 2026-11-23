@@ -793,11 +793,39 @@ class Pipeline:
 
     async def suggest(self):
         from app.schemas.audit import InfluencerSuggestions
+        from app.services.entitlements import configuration
+        from app.services.leaders import LeaderCatalogue, rank_screened_leaders
 
         questionnaire, _ = await self.questionnaire()
         if not questionnaire:
             raise AppError("PREREQUISITES_MISSING", "Complete the questionnaire first", 422)
-        candidates = await self.scraper.search(questionnaire["niche"])
+        # Prefer the administrator-screened shared catalogue. It is reusable
+        # across thousands of users and never needs a user's Instagram cookie.
+        catalogue = await configuration(self.db, "leader_catalogue")
+        candidates = []
+        if catalogue:
+            try:
+                leaders = LeaderCatalogue.model_validate(catalogue.data).leaders
+                ranked = rank_screened_leaders(leaders, questionnaire)
+                candidates = [
+                    {
+                        "username": row.username,
+                        "name": row.username,
+                        "biography": row.screening_notes,
+                        "external_url": str(row.source_url),
+                        "content_areas": row.content_areas,
+                        "country": row.country,
+                        "language": row.language,
+                        "tier": row.tier,
+                    }
+                    for _, row, _ in ranked[:15]
+                ]
+            except ValueError as exc:
+                raise AppError("CATALOGUE_INVALID", "Curated leader catalogue is invalid", 409) from exc
+        if not candidates:
+            # Apify is an optional acquisition fallback for operators who have
+            # configured a shared service session; it is never per-user data.
+            candidates = await self.scraper.search(questionnaire["niche"])
         # Let the model select only relevant, usable public handles from a
         # larger discovery pool. Raw hashtag results are never shown directly.
         selected = await self.llm.generate(
