@@ -792,14 +792,25 @@ class Pipeline:
         return {**result, "analysis_job_id": analysis.id}, []
 
     async def suggest(self):
+        from app.schemas.audit import InfluencerSuggestions
+
         questionnaire, _ = await self.questionnaire()
         if not questionnaire:
             raise AppError("PREREQUISITES_MISSING", "Complete the questionnaire first", 422)
         candidates = await self.scraper.search(questionnaire["niche"])
-        analysis = await self.llm.generate(
-            "analysis", {"candidates": candidates, "questionnaire": questionnaire}, Analysis
+        # Let the model select only relevant, usable public handles from a
+        # larger discovery pool. Raw hashtag results are never shown directly.
+        selected = await self.llm.generate(
+            "suggest",
+            {"candidates": candidates, "questionnaire": questionnaire},
+            InfluencerSuggestions,
         )
-        return {"candidates": candidates, "analysis": analysis.model_dump()}, []
+        by_username = {row.get("username", "").lower(): row for row in candidates}
+        suggestions = []
+        for item in selected.suggestions:
+            raw = by_username.get(item.username.lower(), {})
+            suggestions.append({**raw, **item.model_dump()})
+        return {"candidates": suggestions, "analysis": {"suggestions": [x.model_dump() for x in selected.suggestions]}}, []
 
     async def regenerate(self):
         from app.schemas.engine import IterateInput

@@ -380,10 +380,10 @@ class ApifyService:
             {
                 "search": f"#{tag}",
                 "searchType": "hashtag",
-                "searchLimit": 3,
+                "searchLimit": 15,
                 "resultsType": "details",
-                "resultsLimit": 3,
+                "resultsLimit": 15,
             },
             "profile",
-            3,
+            15,
         )

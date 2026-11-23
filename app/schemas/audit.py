@@ -56,6 +56,17 @@ class Analysis(StrictModel):
         return self
 
 
+class InfluencerSuggestion(StrictModel):
+    username: str = Field(min_length=1, max_length=100)
+    name: str = ""
+    reason: str = Field(min_length=1, max_length=2000)
+    relevance: int = Field(ge=0, le=100)
+
+
+class InfluencerSuggestions(StrictModel):
+    suggestions: list[InfluencerSuggestion] = Field(min_length=1, max_length=3)
+
+
 class Beat(StrictModel):
     start_seconds: int = Field(ge=0)
     end_seconds: int = Field(gt=0)

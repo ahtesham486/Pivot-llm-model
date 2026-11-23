@@ -100,14 +100,28 @@ class ProfileNormalized(BaseModel):
 
 
 def normalize_profile(item):
+    # Apify returns different keys depending on actor/search mode. Preserve
+    # the handle so downstream ranking never receives anonymous candidates.
+    username = (
+        item.get("username")
+        or item.get("ownerUsername")
+        or item.get("userName")
+        or item.get("handle")
+        or item.get("profileUsername")
+        or ""
+    )
+    if not username:
+        url = item.get("url") or item.get("profileUrl") or item.get("webUrl") or ""
+        if "instagram.com/" in str(url):
+            username = str(url).rstrip("/").split("instagram.com/")[-1].split("?")[0]
     return ProfileNormalized(
-        username=item.get("username", ""),
+        username=username,
         name=item.get("fullName") or item.get("name") or "",
         biography=item.get("biography") or "",
         followers=item.get("followersCount", item.get("followers_count")),
         following=item.get("followsCount", item.get("follows_count")),
-        media_count=item.get("postsCount", item.get("media_count")),
-        external_url=item.get("externalUrl"),
+        media_count=item.get("postsCount", item.get("media_count", item.get("posts_count"))),
+        external_url=item.get("externalUrl") or item.get("external_url"),
         is_private=bool(item.get("private", False)),
     )
 
