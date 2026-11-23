@@ -370,11 +370,16 @@ class ApifyService:
         return [ReelNormalized.model_validate(item) for item in data]
 
     async def search(self, niche):
+        # Public discovery mode: user-search requires an Instagram-authenticated
+        # Apify session and returns provider 401s for token-only runs. Hashtag
+        # discovery works with the public actor and still yields profile details
+        # that the suggestion pipeline can rank.
+        tag = str(niche or "content").strip().lstrip("#").replace(" ", "")
         return await self.scrape(
             self.settings.apify_profile_actor,
             {
-                "search": niche,
-                "searchType": "user",
+                "search": f"#{tag}",
+                "searchType": "hashtag",
                 "searchLimit": 3,
                 "resultsType": "details",
                 "resultsLimit": 3,
