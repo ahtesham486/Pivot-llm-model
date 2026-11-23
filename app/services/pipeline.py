@@ -806,7 +806,19 @@ class Pipeline:
         if catalogue:
             try:
                 leaders = LeaderCatalogue.model_validate(catalogue.data).leaders
-                ranked = rank_screened_leaders(leaders, questionnaire)
+                ranking_profile = {
+                    **questionnaire,
+                    "content_areas": [
+                        value for value in (
+                            questionnaire.get("niche"),
+                            questionnaire.get("sub_niche"),
+                            questionnaire.get("category"),
+                        ) if value
+                    ],
+                    "language": (questionnaire.get("target_audience") or {}).get("language", ""),
+                    "country": (questionnaire.get("target_audience") or {}).get("location", ""),
+                }
+                ranked = rank_screened_leaders(leaders, ranking_profile)
                 candidates = [
                     {
                         "username": row.username,
