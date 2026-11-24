@@ -220,31 +220,82 @@ class LLMClient:
                 await asyncio.sleep(2**attempt)
         raise AppError("LLM_UNAVAILABLE", "Language model request failed", 502) from last_error
 
-    async def web_search(self, prompt: str) -> str:
-        """Use OpenAI Responses web search; returns source-backed text only."""
-        if self.settings.llm_provider != "openai":
-            raise AppError("LLM_UNAVAILABLE", "Web search requires OpenAI provider", 502)
+    async def web_search(self, prompt: str) -> dict:
+        """OpenAI Responses API + web_search; returns text and citation URLs.
+
+        Uses OPENAI_API_KEY even when LLM_PROVIDER=openrouter, because web_search
+        is an OpenAI-hosted tool. Citation URLs are the source of truth for
+        Instagram profile discovery — never invent handles.
+        """
         key = self.settings.openai_api_key.get_secret_value()
         if not key:
-            raise AppError("CONFIGURATION_ERROR", "OPENAI_API_KEY is not configured", 500)
+            raise AppError("CONFIGURATION_ERROR", "OPENAI_API_KEY is not configured", 503)
+        model = (self.settings.model_web_search or "gpt-4o-mini").strip() or "gpt-4o-mini"
         async with httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds) as client:
             response = await client.post(
                 self.settings.openai_base_url.rstrip("/") + "/responses",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={"model": self.settings.model_analysis, "tools": [{"type": "web_search"}], "input": prompt},
+                json={
+                    "model": model,
+                    "tools": [{"type": "web_search"}],
+                    "tool_choice": "auto",
+                    "input": prompt,
+                },
             )
         if response.status_code >= 400:
+            structlog.get_logger().warning(
+                "openai_web_search_failed",
+                status=response.status_code,
+                body=(response.text or "")[:400],
+            )
             raise AppError("LLM_UNAVAILABLE", "OpenAI web search failed", 502)
-        data = response.json()
+        data = response.json() if response.content else {}
+        if not isinstance(data, dict):
+            raise AppError("LLM_UNAVAILABLE", "OpenAI web search returned invalid JSON", 502)
+        parts: list[str] = []
+        citations: list[dict] = []
+        urls: list[str] = []
         if data.get("output_text"):
-            return str(data["output_text"])
-        parts = []
+            parts.append(str(data["output_text"]))
         for item in data.get("output") or []:
+            if not isinstance(item, dict):
+                continue
             for content in item.get("content") or []:
-                text = content.get("text") if isinstance(content, dict) else None
+                if not isinstance(content, dict):
+                    continue
+                text = content.get("text")
                 if text:
                     parts.append(str(text))
-        return "\n".join(parts)
+                for ann in content.get("annotations") or []:
+                    if not isinstance(ann, dict):
+                        continue
+                    url = ann.get("url")
+                    if not url:
+                        continue
+                    citations.append(
+                        {
+                            "url": str(url),
+                            "title": ann.get("title"),
+                            "type": ann.get("type"),
+                        }
+                    )
+                    urls.append(str(url))
+        # Dedupe URLs, keep order.
+        seen: set[str] = set()
+        unique_urls: list[str] = []
+        for url in urls:
+            if url in seen:
+                continue
+            seen.add(url)
+            unique_urls.append(url)
+        text = "\n".join(parts).strip()
+        await self.log(
+            "web_search",
+            model,
+            safe_usage(data.get("usage") if isinstance(data.get("usage"), dict) else {}),
+            True,
+        )
+        return {"text": text, "urls": unique_urls, "citations": citations}
 
     async def log(self, task, model, usage, success):
         import hashlib
