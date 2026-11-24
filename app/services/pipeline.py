@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
+import structlog
 from sqlalchemy import select
 
 from app.core.config import get_settings
@@ -838,7 +839,15 @@ class Pipeline:
         if not candidates:
             # Apify is an optional acquisition fallback for operators who have
             # configured a shared service session; it is never per-user data.
-            candidates = await self.scraper.search(questionnaire["niche"])
+            try:
+                candidates = await self.scraper.search(questionnaire["niche"])
+            except Exception as exc:
+                # Discovery is optional. Do not fail the whole suggestion job;
+                # the OpenAI profile-recommendation mode below can still run.
+                structlog.get_logger().warning(
+                    "leader_discovery_unavailable", error=type(exc).__name__
+                )
+                candidates = []
         # Let the model select only relevant, usable public handles from a
         # larger discovery pool. Raw hashtag results are never shown directly.
         selected = await self.llm.generate(
