@@ -236,7 +236,15 @@ class LLMClient:
         if response.status_code >= 400:
             raise AppError("LLM_UNAVAILABLE", "OpenAI web search failed", 502)
         data = response.json()
-        return str(data.get("output_text") or "")
+        if data.get("output_text"):
+            return str(data["output_text"])
+        parts = []
+        for item in data.get("output") or []:
+            for content in item.get("content") or []:
+                text = content.get("text") if isinstance(content, dict) else None
+                if text:
+                    parts.append(str(text))
+        return "\n".join(parts)
 
     async def log(self, task, model, usage, success):
         import hashlib
