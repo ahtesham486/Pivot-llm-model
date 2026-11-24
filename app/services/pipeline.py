@@ -792,6 +792,7 @@ class Pipeline:
         return {**result, "analysis_job_id": analysis.id}, []
 
     async def suggest(self):
+        from datetime import datetime, timezone
         from app.schemas.audit import InfluencerSuggestions
         from app.services.entitlements import configuration
         from app.services.leaders import LeaderCatalogue, rank_screened_leaders
@@ -842,7 +843,12 @@ class Pipeline:
         # larger discovery pool. Raw hashtag results are never shown directly.
         selected = await self.llm.generate(
             "suggest",
-            {"candidates": candidates, "questionnaire": questionnaire},
+            {
+                "candidates": candidates,
+                "questionnaire": questionnaire,
+                "current_year": datetime.now(timezone.utc).year,
+                "discovery_mode": "openai_profile_recommendation" if not candidates else "validated_catalogue",
+            },
             InfluencerSuggestions,
         )
         by_username = {row.get("username", "").lower(): row for row in candidates}
