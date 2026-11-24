@@ -1,6 +1,8 @@
 from datetime import UTC, datetime, timedelta
 
 import structlog
+import httpx
+import re
 from sqlalchemy import select
 
 from app.core.config import get_settings
@@ -848,6 +850,20 @@ class Pipeline:
                     "leader_discovery_unavailable", error=type(exc).__name__
                 )
                 candidates = []
+        if not candidates:
+            current_year = datetime.now(UTC).year
+            search_text = await self.llm.web_search(
+                f"Find 10 currently active public Instagram creator profiles for {questionnaire.get('niche')} "
+                f"{questionnaire.get('sub_niche','')} targeting {questionnaire.get('target_audience',{}).get('location','')} "
+                f"and {questionnaire.get('target_audience',{}).get('language','')}. Current year {current_year}. "
+                "Return only direct https://www.instagram.com/USERNAME/ profile URLs with source evidence. "
+                "Exclude tag pages, reels, search pages, private accounts, brands and invented handles."
+            )
+            for url in re.findall(r"https?://(?:www\\.)?instagram\\.com/([A-Za-z0-9_.]{1,30})/?", search_text):
+                if url.lower() in {"explore", "reels", "accounts", "p", "direct"}:
+                    continue
+                candidates.append({"username": url, "name": url, "external_url": f"https://www.instagram.com/{url}/"})
+            candidates = list({x["username"].lower(): x for x in candidates}.values())[:15]
         if not candidates:
             # Never expose model-invented Instagram handles. A live discovery
             # source or curated catalogue is required for trustworthy output.

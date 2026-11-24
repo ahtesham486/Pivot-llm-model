@@ -220,6 +220,24 @@ class LLMClient:
                 await asyncio.sleep(2**attempt)
         raise AppError("LLM_UNAVAILABLE", "Language model request failed", 502) from last_error
 
+    async def web_search(self, prompt: str) -> str:
+        """Use OpenAI Responses web search; returns source-backed text only."""
+        if self.settings.llm_provider != "openai":
+            raise AppError("LLM_UNAVAILABLE", "Web search requires OpenAI provider", 502)
+        key = self.settings.openai_api_key.get_secret_value()
+        if not key:
+            raise AppError("CONFIGURATION_ERROR", "OPENAI_API_KEY is not configured", 500)
+        async with httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds) as client:
+            response = await client.post(
+                self.settings.openai_base_url.rstrip("/") + "/responses",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json={"model": self.settings.model_analysis, "tools": [{"type": "web_search"}], "input": prompt},
+            )
+        if response.status_code >= 400:
+            raise AppError("LLM_UNAVAILABLE", "OpenAI web search failed", 502)
+        data = response.json()
+        return str(data.get("output_text") or "")
+
     async def log(self, task, model, usage, success):
         import hashlib
 
