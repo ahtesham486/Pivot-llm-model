@@ -859,10 +859,19 @@ class Pipeline:
                 "Return only direct https://www.instagram.com/USERNAME/ profile URLs with source evidence. "
                 "Exclude tag pages, reels, search pages, private accounts, brands and invented handles."
             )
-            for url in re.findall(r"https?://(?:www\\.)?instagram\\.com/([A-Za-z0-9_.]{1,30})/?", search_text):
-                if url.lower() in {"explore", "reels", "accounts", "p", "direct"}:
-                    continue
-                candidates.append({"username": url, "name": url, "external_url": f"https://www.instagram.com/{url}/"})
+            async with httpx.AsyncClient(follow_redirects=True, timeout=15) as verifier:
+                for url in re.findall(r"https?://(?:www\\.)?instagram\\.com/([A-Za-z0-9_.]{1,30})/?", search_text):
+                    profile_url = f"https://www.instagram.com/{url}/"
+                    try:
+                        checked = await verifier.get(profile_url, headers={"User-Agent": "Mozilla/5.0"})
+                        body = checked.text.lower()
+                        if checked.status_code >= 400 or "sorry, this page isn't available" in body:
+                            continue
+                    except httpx.HTTPError:
+                        continue
+                    if url.lower() in {"explore", "reels", "accounts", "p", "direct"}:
+                        continue
+                    candidates.append({"username": url, "name": url, "external_url": profile_url})
             candidates = list({x["username"].lower(): x for x in candidates}.values())[:15]
         if not candidates:
             # Never expose model-invented Instagram handles. A live discovery
