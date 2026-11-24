@@ -243,12 +243,18 @@ class GenerationService:
             profile = await self.db.scalar(
                 select(CreatorProfile).where(CreatorProfile.user_id == self.user_id)
             )
+            questionnaire = await self.db.scalar(
+                select(Questionnaire).where(Questionnaire.user_id == self.user_id)
+            )
+            primary = str((questionnaire.data if questionnaire else {}).get("niche") or "").strip()
             areas = [
                 str(a).strip()
                 for a in ((profile.data if profile else {}) or {}).get("content_areas") or []
                 if str(a).strip()
             ]
-            niche = areas[0] if areas else "creator"
+            # Questionnaire niche is the primary gate; Creator DNA areas are
+            # supporting context and must not silently replace it.
+            niche = primary or (areas[0] if areas else "creator")
             # Demo / first-day packs must still surface 3 lanes. When leader or
             # trend acquisition is still warming, seed a niche starter so Daily 3
             # never sticks at "1 of 3".
