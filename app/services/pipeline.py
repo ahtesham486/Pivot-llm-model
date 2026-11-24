@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import structlog
 import httpx
@@ -860,7 +860,7 @@ class Pipeline:
                 "Exclude tag pages, reels, search pages, private accounts, brands and invented handles."
             )
             async with httpx.AsyncClient(follow_redirects=True, timeout=15) as verifier:
-                for url in re.findall(r"https?://(?:www\\.)?instagram\\.com/([A-Za-z0-9_.]{1,30})/?", search_text):
+                for url in re.findall(r"https?://(?:www\.)?instagram\.com/([A-Za-z0-9_.]{1,30})/?", search_text):
                     profile_url = f"https://www.instagram.com/{url}/"
                     try:
                         checked = await verifier.get(profile_url, headers={"User-Agent": "Mozilla/5.0"})
