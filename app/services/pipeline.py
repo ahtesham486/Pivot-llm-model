@@ -848,6 +848,18 @@ class Pipeline:
                     "leader_discovery_unavailable", error=type(exc).__name__
                 )
                 candidates = []
+        if not candidates:
+            # Never expose model-invented Instagram handles. A live discovery
+            # source or curated catalogue is required for trustworthy output.
+            return {
+                "candidates": [],
+                "analysis": {
+                    "suggestions": [],
+                    "limitations": [
+                        "No verified public Instagram discovery source was available; no handles were generated."
+                    ],
+                },
+            }, ["LEADER_DISCOVERY_UNAVAILABLE"]
         # Let the model select only relevant, usable public handles from a
         # larger discovery pool. Raw hashtag results are never shown directly.
         selected = await self.llm.generate(
