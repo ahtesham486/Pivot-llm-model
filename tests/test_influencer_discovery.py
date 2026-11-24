@@ -45,4 +45,5 @@ def test_discovery_prompt_includes_niche_and_locale():
     assert "finance" in prompt
     assert "Pakistan" in prompt
     assert "Roman Urdu" in prompt
-    assert "site:instagram.com" in prompt
+    assert "StarNgage" in prompt
+    assert "https://www.instagram.com/USERNAME/" in prompt

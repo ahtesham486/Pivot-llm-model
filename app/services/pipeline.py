@@ -873,14 +873,21 @@ class Pipeline:
                 search.get("text") or "",
                 *list(search.get("urls") or []),
             )
-            # Prefer handles that appeared as citation URLs (source-backed).
+            # Prefer handles that appeared as exact Instagram citation URLs.
             cited = []
             for url in search.get("urls") or []:
                 handle = handle_from_instagram_url(url)
                 if handle and handle.lower() not in {h.lower() for h in cited}:
                     cited.append(handle)
             ordered = cited + [h for h in handles if h.lower() not in {c.lower() for c in cited}]
+            structlog.get_logger().info(
+                "suggest_web_search_handles",
+                handle_count=len(ordered),
+                citation_count=len(search.get("urls") or []),
+                text_chars=len(search.get("text") or ""),
+            )
             verified: list[dict] = []
+            unverified: list[dict] = []
             for handle in ordered[:12]:
                 if len(verified) >= 6:
                     break
@@ -904,20 +911,39 @@ class Pipeline:
                     )
                 except Exception as exc:
                     structlog.get_logger().info(
-                        "suggest_profile_rejected",
+                        "suggest_profile_apify_failed",
                         username=handle,
                         error=type(exc).__name__,
                     )
+                    # Keep source-backed handles even when Apify is down/rate-limited.
+                    unverified.append(
+                        {
+                            "username": handle,
+                            "name": handle,
+                            "biography": "",
+                            "external_url": profile_url,
+                            "followers": None,
+                            "is_private": False,
+                            "source": "openai_web_search",
+                        }
+                    )
                     continue
-            candidates = verified
+            candidates = verified or unverified[:6]
+            if unverified and not verified:
+                warnings.append("APIFY_PROFILE_UNVERIFIED")
             discovery_mode = "openai_web_search"
-            if warnings and not candidates:
+            if not candidates:
+                detail = (
+                    f"web_search returned {len(ordered)} candidate handle(s) "
+                    f"from {len(search.get('urls') or [])} citation URL(s)."
+                )
                 return {
                     "candidates": [],
                     "analysis": {
                         "suggestions": [],
                         "limitations": [
-                            "OpenAI web search was unavailable; no Instagram handles were generated."
+                            "No Instagram handles could be extracted from OpenAI web search "
+                            f"sources. {detail}"
                         ],
                     },
                 }, warnings + ["LEADER_DISCOVERY_UNAVAILABLE"]
@@ -929,7 +955,7 @@ class Pipeline:
                     "suggestions": [],
                     "limitations": [
                         "No verified public Instagram profiles were found from web search "
-                        "citations and Apify profile checks; no handles were generated."
+                        "sources; no handles were generated."
                     ],
                 },
             }, ["LEADER_DISCOVERY_UNAVAILABLE"]

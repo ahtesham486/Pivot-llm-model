@@ -107,12 +107,16 @@ def discovery_search_prompt(questionnaire: dict, *, current_year: int) -> str:
     language = str(audience.get("language") or "").strip()
     topics = ", ".join(x for x in (niche, sub, category) if x) or "creator education"
     locale = " ".join(x for x in (location, language) if x) or "English"
+    # Instagram.com itself is poorly indexed; ranking directories / public lists are the
+    # reliable web_search sources. The model must copy handles that appear in those sources.
     return (
-        f"Find currently active public Instagram creator profile pages for {topics} "
-        f"aimed at {locale} audiences. Prefer individual creators over brands. "
-        f"Use web search queries like: site:instagram.com {topics} {locale} creators. "
-        f"Current year {current_year}. "
-        "Return only exact https://www.instagram.com/USERNAME/ profile URLs that appear "
-        "in your search sources. Exclude /reel/, /p/, /tags/, /explore/, search pages, "
-        "private accounts, invented handles, and non-Instagram links."
+        f"Using web search, find real public Instagram creators for {topics} "
+        f"aimed at {locale} audiences (year {current_year}). "
+        "Search influencer ranking sites and public lists "
+        "(StarNgage, HypeAuditor, Modash, Heepsy, CollabIn, Afluencer, etc.). "
+        "For each creator that appears in those sources, output one line exactly like:\n"
+        "https://www.instagram.com/USERNAME/\n"
+        "Give 8 lines. Only use usernames that appear in the sources — never invent handles. "
+        "Prefer individual creators over brands or celebrity gossip pages when the niche fits. "
+        "Exclude /reel/, /p/, /tags/, /explore/, and non-Instagram links."
     )

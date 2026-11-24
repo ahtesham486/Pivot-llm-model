@@ -238,7 +238,8 @@ class LLMClient:
                 json={
                     "model": model,
                     "tools": [{"type": "web_search"}],
-                    "tool_choice": "auto",
+                    # Force a live search so niche discovery does not skip the tool.
+                    "tool_choice": "required",
                     "input": prompt,
                 },
             )
@@ -260,6 +261,19 @@ class LLMClient:
         for item in data.get("output") or []:
             if not isinstance(item, dict):
                 continue
+            # Capture source URLs from the web_search_call action when present.
+            action = item.get("action") if item.get("type") == "web_search_call" else None
+            if isinstance(action, dict):
+                for src in action.get("sources") or []:
+                    if isinstance(src, dict) and src.get("url"):
+                        urls.append(str(src["url"]))
+                        citations.append(
+                            {
+                                "url": str(src["url"]),
+                                "title": src.get("title"),
+                                "type": "web_search_source",
+                            }
+                        )
             for content in item.get("content") or []:
                 if not isinstance(content, dict):
                     continue

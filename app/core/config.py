@@ -87,8 +87,8 @@ class Settings(BaseSettings):
     model_analysis: str = "nvidia/nemotron-3.5-super-vl:free"
     model_audit: str = "nvidia/nemotron-3.5-super-vl:free"
     model_memory: str = "nvidia/nemotron-3.5-super-vl:free"
-    # Responses API + web_search (must be an OpenAI-hosted model).
-    model_web_search: str = "gpt-4o-mini"
+    # Responses API + web_search (OpenAI-hosted model; gpt-4o finds ranking-site handles better).
+    model_web_search: str = "gpt-4o"
     llm_structured_outputs: bool = True
     model_embedding: str = "openai/text-embedding-3-small"
     embeddings_enabled: bool = False
