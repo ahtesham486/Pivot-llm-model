@@ -33,6 +33,7 @@ from app.api.strategy import router as strategy_router
 from app.api.understanding import router as understanding_router
 from app.core.body_limits import RequestBodyLimits
 from app.core.config import get_settings
+from app.core.debug_logging import APIDebugLogging, emit, initial_path, log_path
 from app.core.errors import AppError
 from app.db.session import Session, engine
 from app.schemas.responses import ErrorResponse, HealthResponse
@@ -85,13 +86,16 @@ app.add_middleware(RequestBodyLimits)
 
 @app.middleware("http")
 async def request_id(request: Request, call_next):
-    request.state.request_id = str(uuid4())
+    request.state.request_id = getattr(request.state, "request_id", None) or str(uuid4())
     response = await call_next(request)
     response.headers["X-Request-ID"] = request.state.request_id
     response.headers["X-Content-Type-Options"] = "nosniff"
     if request.url.path.startswith("/api/v1/"):
         response.headers.setdefault("Cache-Control", "private, no-store")
     return response
+
+
+app.add_middleware(APIDebugLogging)
 
 
 @app.exception_handler(AppError)
@@ -128,6 +132,13 @@ async def http_error(request, exc):
 @app.exception_handler(Exception)
 async def unexpected_error(request, exc):
     structlog.get_logger().error("request_failed", error_type=type(exc).__name__)
+    if initial_path(request.url.path):
+        emit(
+            "api_debug_response",
+            body={"error": {"code": "INTERNAL_ERROR", "message": "Request failed", "details": {}}},
+            request_id=getattr(request.state, "request_id", None),
+            method=request.method, path=log_path(request.url.path), status_code=500,
+        )
     # ServerErrorMiddleware renders this handler outside the normal CORS layer.
     # Preserve a trusted web client's ability to read the sanitized failure.
     headers = {}

@@ -9,6 +9,9 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_settings
+from app.core.debug_logging import emit as debug_emit
+from app.core.debug_logging import enabled as debug_enabled
+from app.core.debug_logging import initial_job
 from app.core.errors import AppError
 from app.db.session import Session
 from app.models.entities import AuditRun, InstagramAccount, LLMCall, ScrapeCache, now
@@ -28,6 +31,9 @@ async def run_step(ctx, run_id, step):
         # crashed worker cannot block the same user for half an hour.
         lock = redis.lock(f"worker:user:{run.user_id}", timeout=1600, blocking_timeout=1)
         if not await lock.acquire():
+            if debug_enabled() and initial_job(run):
+                debug_emit("job_debug_waiting", job_id=run_id, kind=run.kind, step=step,
+                           status=run.status, reason="user_lock_busy")
             return  # Durable dispatcher retries the pending row.
         try:
             await db.refresh(run, with_for_update=True)
@@ -89,6 +95,9 @@ async def run_step(ctx, run_id, step):
             run.status, run.updated_at = "running", now()
             await db.commit()
             try:
+                if debug_enabled() and initial_job(run):
+                    debug_emit("job_debug_started", job_id=run_id, kind=run.kind, step=step,
+                               action=run.context.get("action"), attempt=state["attempts"])
                 from app.services.foundation_controls import check_flag, require_processing
 
                 await require_processing(db, run.user_id)
@@ -150,6 +159,10 @@ async def run_step(ctx, run_id, step):
                 }
                 run.updated_at = now()
                 await db.commit()
+                if debug_enabled() and initial_job(run):
+                    debug_emit("job_debug_result", body=result, job_id=run_id, kind=run.kind,
+                               step=step, status=run.status, warnings=run.warnings,
+                               has_result=result is not None)
                 if run.status == "queued":
                     await safe_dispatch(redis, run)
             except Exception as exc:
@@ -210,6 +223,10 @@ async def run_step(ctx, run_id, step):
                         }
                 await db.commit()
                 structlog.get_logger().warning("step_failed", run_id=run_id, step=step, code=code)
+                if debug_enabled() and initial_job(run):
+                    debug_emit("job_debug_failed", body=run.steps[step].get("error_details"),
+                               job_id=run_id, kind=run.kind, step=step, status=run.status,
+                               error_code=code, retry=retry, error_type=type(exc).__name__)
                 if retry:
                     await redis.enqueue_job(
                         "run_step",

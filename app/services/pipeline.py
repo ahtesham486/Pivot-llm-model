@@ -793,173 +793,63 @@ class Pipeline:
         return {**result, "analysis_job_id": analysis.id}, []
 
     async def suggest(self):
-        from datetime import datetime, timezone
         from app.schemas.audit import InfluencerSuggestions
-        from app.services.entitlements import configuration
-        from app.services.leaders import LeaderCatalogue, rank_screened_leaders
+        from app.services.influencer_discovery import (
+            discovery_search_prompt,
+            extract_instagram_handles,
+            handle_from_instagram_url,
+        )
 
         questionnaire, _ = await self.questionnaire()
         if not questionnaire:
             raise AppError("PREREQUISITES_MISSING", "Complete the questionnaire first", 422)
-        # Prefer the administrator-screened shared catalogue. It is reusable
-        # across thousands of users and never needs a user's Instagram cookie.
-        catalogue = await configuration(self.db, "leader_catalogue")
-        candidates = []
-        if catalogue:
-            try:
-                leaders = LeaderCatalogue.model_validate(catalogue.data).leaders
-                ranking_profile = {
-                    **questionnaire,
-                    "content_areas": [
-                        value for value in (
-                            questionnaire.get("niche"),
-                            questionnaire.get("sub_niche"),
-                            questionnaire.get("category"),
-                        ) if value
-                    ],
-                    "language": (questionnaire.get("target_audience") or {}).get("language", ""),
-                    "country": (questionnaire.get("target_audience") or {}).get("location", ""),
-                }
-                ranked = rank_screened_leaders(leaders, ranking_profile)
-                candidates = [
-                    {
-                        "username": row.username,
-                        "name": row.username,
-                        "biography": row.screening_notes,
-                        "external_url": str(row.source_url),
-                        "content_areas": row.content_areas,
-                        "country": row.country,
-                        "language": row.language,
-                        "tier": row.tier,
-                    }
-                    for _, row, _ in ranked[:15]
-                ]
-            except ValueError as exc:
-                raise AppError("CATALOGUE_INVALID", "Curated leader catalogue is invalid", 409) from exc
-        discovery_mode = "validated_catalogue" if candidates else "none"
-        if not candidates:
-            # Apify username search needs a shared Instagram session cookie.
-            try:
-                candidates = await self.scraper.search(questionnaire["niche"])
-                discovery_mode = "apify_session_search"
-            except Exception as exc:
-                structlog.get_logger().warning(
-                    "leader_discovery_unavailable", error=type(exc).__name__
-                )
-                candidates = []
-        if not candidates:
-            # OpenAI Responses web_search → exact Instagram URLs from citations,
-            # then Apify public profile scrape to prove the handle still exists.
-            # Never trust raw HTTP GETs to instagram.com from a VPS IP.
-            from app.services.influencer_discovery import (
-                discovery_search_prompt,
-                extract_instagram_handles,
-                handle_from_instagram_url,
+        # Discovery uses only OpenAI web search. No catalogue, session search,
+        # Instagram HTTP requests or Apify profile verification on this endpoint.
+        warnings: list[str] = []
+        try:
+            search = await self.llm.web_search(
+                discovery_search_prompt(questionnaire, current_year=datetime.now(UTC).year)
             )
-
-            current_year = datetime.now(UTC).year
-            warnings: list[str] = []
-            try:
-                search = await self.llm.web_search(
-                    discovery_search_prompt(questionnaire, current_year=current_year)
-                )
-            except AppError as exc:
-                structlog.get_logger().warning(
-                    "openai_web_search_unavailable", code=exc.code, message=exc.message
-                )
-                search = {"text": "", "urls": [], "citations": []}
-                warnings.append("OPENAI_WEB_SEARCH_UNAVAILABLE")
-            handles = extract_instagram_handles(
-                search.get("text") or "",
-                *list(search.get("urls") or []),
-            )
-            # Prefer handles that appeared as exact Instagram citation URLs.
-            cited = []
-            for url in search.get("urls") or []:
-                handle = handle_from_instagram_url(url)
-                if handle and handle.lower() not in {h.lower() for h in cited}:
-                    cited.append(handle)
-            ordered = cited + [h for h in handles if h.lower() not in {c.lower() for c in cited}]
-            structlog.get_logger().info(
-                "suggest_web_search_handles",
-                handle_count=len(ordered),
-                citation_count=len(search.get("urls") or []),
-                text_chars=len(search.get("text") or ""),
-            )
-            verified: list[dict] = []
-            unverified: list[dict] = []
-            for handle in ordered[:12]:
-                if len(verified) >= 6:
-                    break
-                profile_url = f"https://www.instagram.com/{handle}/"
-                try:
-                    profile = await self.scraper.get_profile(handle)
-                    payload = profile.model_dump(mode="json")
-                    if payload.get("is_private"):
-                        continue
-                    username = (payload.get("username") or handle).lstrip("@")
-                    verified.append(
-                        {
-                            "username": username,
-                            "name": payload.get("name") or username,
-                            "biography": payload.get("biography") or "",
-                            "external_url": profile_url,
-                            "followers": payload.get("followers"),
-                            "is_private": False,
-                            "source": "openai_web_search+apify",
-                        }
-                    )
-                except Exception as exc:
-                    structlog.get_logger().info(
-                        "suggest_profile_apify_failed",
-                        username=handle,
-                        error=type(exc).__name__,
-                    )
-                    # Keep source-backed handles even when Apify is down/rate-limited.
-                    unverified.append(
-                        {
-                            "username": handle,
-                            "name": handle,
-                            "biography": "",
-                            "external_url": profile_url,
-                            "followers": None,
-                            "is_private": False,
-                            "source": "openai_web_search",
-                        }
-                    )
-                    continue
-            candidates = verified or unverified[:6]
-            if unverified and not verified:
-                warnings.append("APIFY_PROFILE_UNVERIFIED")
-            discovery_mode = "openai_web_search"
-            if not candidates:
-                detail = (
-                    f"web_search returned {len(ordered)} candidate handle(s) "
-                    f"from {len(search.get('urls') or [])} citation URL(s)."
-                )
-                return {
-                    "candidates": [],
-                    "analysis": {
-                        "suggestions": [],
-                        "limitations": [
-                            "No Instagram handles could be extracted from OpenAI web search "
-                            f"sources. {detail}"
-                        ],
-                    },
-                }, warnings + ["LEADER_DISCOVERY_UNAVAILABLE"]
+        except AppError as exc:
+            structlog.get_logger().warning("openai_web_search_unavailable", code=exc.code)
+            search = {"text": "", "urls": [], "citations": []}
+            warnings.append("OPENAI_WEB_SEARCH_UNAVAILABLE")
+        handles = extract_instagram_handles(search.get("text") or "", *list(search.get("urls") or []))
+        cited = []
+        for url in search.get("urls") or []:
+            handle = handle_from_instagram_url(url)
+            if handle and handle.lower() not in {h.lower() for h in cited}:
+                cited.append(handle)
+        ordered = cited + [h for h in handles if h.lower() not in {c.lower() for c in cited}]
+        structlog.get_logger().info(
+            "suggest_web_search_handles", run_id=self.run.id,
+            handle_count=len(ordered), citation_count=len(search.get("urls") or []),
+            text_chars=len(search.get("text") or ""),
+        )
+        # Keep existing candidate keys. Null means the search did not verify live
+        # profile statistics/privacy; do not claim a profile scrape took place.
+        candidates = [
+            {
+                "username": handle, "name": handle, "biography": "",
+                "external_url": f"https://www.instagram.com/{handle}/",
+                "followers": None, "is_private": None, "source": "openai_web_search",
+            }
+            for handle in ordered[:6]
+        ]
+        discovery_mode = "openai_web_search"
         if not candidates:
-            # Never expose model-invented Instagram handles.
             return {
                 "candidates": [],
                 "analysis": {
                     "suggestions": [],
                     "limitations": [
-                        "No verified public Instagram profiles were found from web search "
-                        "sources; no handles were generated."
+                        "No Instagram handles could be extracted from OpenAI web search sources. "
+                        f"web_search returned {len(ordered)} candidate handle(s) "
+                        f"from {len(search.get('urls') or [])} citation URL(s)."
                     ],
                 },
-            }, ["LEADER_DISCOVERY_UNAVAILABLE"]
-        # Rank only from the verified discovery pool — never invent usernames.
+            }, warnings + ["LEADER_DISCOVERY_UNAVAILABLE"]
+        # Rank only from the search discovery pool — never invent usernames.
         selected = await self.llm.generate(
             "suggest",
             {
@@ -979,11 +869,11 @@ class Pipeline:
                 continue
             suggestions.append({**raw, **item.model_dump()})
         if not suggestions:
-            # Fallback: return top verified Apify profiles if the ranker misfires.
+            # Fallback: return source-backed search candidates if the ranker misfires.
             suggestions = [
                 {
                     **row,
-                    "reason": "Verified public Instagram profile from discovery sources.",
+                    "reason": "Instagram handle found in OpenAI web search sources; live profile not verified.",
                     "relevance": 70,
                 }
                 for row in candidates[:3]

@@ -6,6 +6,104 @@ from app.services.influencer_discovery import (
 )
 
 
+async def test_suggest_is_openai_search_only_and_retains_result_contract():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.schemas.audit import InfluencerSuggestions
+    from app.services.pipeline import Pipeline
+
+    pipeline = object.__new__(Pipeline)
+    pipeline.run = SimpleNamespace(id="suggest-test")
+    pipeline.db = AsyncMock()
+    pipeline.scraper = AsyncMock()
+    pipeline.questionnaire = AsyncMock(return_value=({"niche": "fitness"}, []))
+    pipeline.llm = AsyncMock()
+    pipeline.llm.web_search.return_value = {
+        "text": "Try @firstcoach and @secondcoach", "urls": ["https://www.instagram.com/secondcoach/"],
+    }
+    pipeline.llm.generate.return_value = InfluencerSuggestions(suggestions=[
+        {"username": "secondcoach", "name": "Coach", "reason": "Fitness content", "relevance": 90},
+    ])
+    result, warnings = await pipeline.suggest()
+    assert warnings == []
+    assert result["candidates"][0]["username"] == "secondcoach"
+    assert result["candidates"][0]["source"] == "openai_web_search"
+    assert result["candidates"][0]["followers"] is None
+    assert result["analysis"]["suggestions"][0]["username"] == "secondcoach"
+    assert not pipeline.scraper.mock_calls
+    assert not pipeline.db.mock_calls
+    pipeline.llm.web_search.assert_awaited_once()
+
+
+async def test_suggest_does_not_invent_candidates_when_search_has_no_handles():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.pipeline import Pipeline
+
+    pipeline = object.__new__(Pipeline)
+    pipeline.run = SimpleNamespace(id="empty-suggest")
+    pipeline.questionnaire = AsyncMock(return_value=({"niche": "fitness"}, []))
+    pipeline.llm = AsyncMock()
+    pipeline.llm.web_search.return_value = {"text": "No suitable profiles", "urls": []}
+    result, warnings = await pipeline.suggest()
+    assert result["candidates"] == [] and result["analysis"]["suggestions"] == []
+    assert warnings == ["LEADER_DISCOVERY_UNAVAILABLE"]
+    pipeline.llm.generate.assert_not_awaited()
+
+
+async def test_suggest_api_worker_and_polling_keep_async_contract(harness, monkeypatch, capsys):
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import select
+
+    from app.core.config import get_settings
+    from app.models.entities import Questionnaire, User
+    from app.schemas.audit import InfluencerSuggestions
+    from app.workers.jobs import run_step
+    from tests.conftest import register
+
+    client, factory, redis = harness
+    monkeypatch.setenv("API_DEBUG_LOGGING", "true")
+    monkeypatch.setenv("INFLUENCER_SUGGESTIONS_ENABLED", "true")
+    get_settings.cache_clear()
+    headers, _ = await register(client)
+    async with factory() as db:
+        user = await db.scalar(select(User))
+        db.add(Questionnaire(user_id=user.id, data={"niche": "fitness"}))
+        await db.commit()
+    monkeypatch.setattr("app.services.llm.LLMClient.web_search", AsyncMock(return_value={
+        "text": "Fitness creator @coachone", "urls": ["https://www.instagram.com/coachone/"],
+    }))
+    monkeypatch.setattr("app.services.llm.LLMClient.generate", AsyncMock(return_value=
+        InfluencerSuggestions(suggestions=[
+            {"username": "coachone", "name": "Coach", "reason": "Fitness", "relevance": 90},
+        ])
+    ))
+    scrape_search = AsyncMock(side_effect=AssertionError("Suggestion must not scrape"))
+    profile_fetch = AsyncMock(side_effect=AssertionError("Suggestion must not scrape profiles"))
+    monkeypatch.setattr("app.services.pipeline.ApifyService.search", scrape_search)
+    monkeypatch.setattr("app.services.pipeline.ApifyService.get_profile", profile_fetch)
+    response = await client.post("/api/v1/influencers/suggest", headers=headers)
+    assert response.status_code == 202, response.text
+    assert set(response.json()) == {"job_id", "status"}
+    job_id = response.json()["job_id"]
+    await run_step({"redis": redis}, job_id, "SUGGEST")
+    completed = await client.get(f"/api/v1/jobs/{job_id}", headers=headers)
+    assert completed.status_code == 200, completed.text
+    data = completed.json()
+    assert data["status"] == "completed", data
+    assert data["result"]["candidates"][0]["username"] == "coachone"
+    assert data["result"]["analysis"]["suggestions"][0]["username"] == "coachone"
+    scrape_search.assert_not_awaited()
+    profile_fetch.assert_not_awaited()
+    logs = capsys.readouterr().out
+    assert "job_debug_result" in logs and "api_debug_response_body" in logs
+    assert job_id in logs and "coachone" in logs
+    assert headers["Authorization"].split()[1] not in logs
+
+
 def test_extracts_exact_profile_urls_and_rejects_reserved_paths():
     text = """
     Good: https://www.instagram.com/earnovalab/

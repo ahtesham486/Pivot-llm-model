@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
     app_secret_key: SecretStr = SecretStr("development-only-change-this-key-before-deploying")
     environment: str = "development"
+    api_debug_logging: bool = False
+    api_debug_log_chunk_chars: int = Field(default=10000, ge=500, le=30000)
     database_url: str = "postgresql+asyncpg://audit:audit@localhost:5432/audit"
     redis_url: str = "redis://localhost:6379/0"
     # Comma-separated origins for OAuth return redirects, e.g.
