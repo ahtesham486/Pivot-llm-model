@@ -15,10 +15,14 @@ class SourceService:
     def __init__(self, db, redis, user_id):
         self.db, self.redis, self.user_id = db, redis, user_id
 
-    async def bootstrap(self):
+    async def bootstrap(self, *, force: bool = False):
         from app.services.ingestion import IngestionService
 
-        result = await IngestionService(self.db, self.user_id, self.redis).synchronize("bootstrap")
+        # Discover still admits the initial 50 posts for a new account. Reopening
+        # onboarding must not reset completed analysis or repeat a fresh sync.
+        result = await IngestionService(self.db, self.user_id, self.redis).synchronize(
+            "bootstrap" if force else "discover", force=force
+        )
         return {
             **result,
             "imported_posts": min(50, result["data"]["metadata_observed"]),

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from datetime import timedelta
+from time import monotonic
 
 import structlog
 from arq import cron
@@ -20,12 +21,40 @@ from app.services.pipeline import Pipeline
 from app.services.queue import KIND_STEPS, recover_jobs, safe_dispatch
 
 
+async def wake_next_job(redis, user_id, finished_run_id):
+    """Wake fresh queued work after releasing the user lock; cron is a fallback."""
+    async with Session() as db:
+        pending = (
+            await db.scalars(
+                select(AuditRun)
+                .where(
+                    AuditRun.user_id == user_id,
+                    AuditRun.status == "queued",
+                    AuditRun.id != finished_run_id,
+                )
+                .order_by(AuditRun.created_at, AuditRun.id)
+            )
+        ).all()
+        for candidate in pending:
+            step = next(
+                (name for name in KIND_STEPS.get(candidate.kind, [])
+                 if candidate.steps.get(name, {}).get("status") != "completed"),
+                None,
+            )
+            # Retry jobs already have their own deferred dispatch/backoff.
+            if step and candidate.steps.get(step, {}).get("attempts", 0) == 0:
+                await safe_dispatch(redis, candidate)
+                return
+
+
 async def run_step(ctx, run_id, step):
+    started = monotonic()
     redis = ctx["redis"]
     async with Session() as db:
         run = await db.get(AuditRun, run_id)
         if not run or run.status in {"cancelled", "completed", "failed"}:
             return
+        user_id = run.user_id
         # Serialize this user's jobs and memory merges across all worker processes.
         # Keep lock TTL above the step timeout (1500s) but short enough that a
         # crashed worker cannot block the same user for half an hour.
@@ -240,6 +269,14 @@ async def run_step(ctx, run_id, step):
                 await lock.release()
             except Exception:
                 pass
+            else:
+                try:
+                    await wake_next_job(redis, user_id, run_id)
+                except Exception:
+                    structlog.get_logger().warning("job_wakeup_failed", run_id=run_id)
+            if run and debug_enabled() and initial_job(run):
+                debug_emit("job_debug_timing", job_id=run_id, kind=run.kind, step=step,
+                           elapsed_ms=round((monotonic() - started) * 1000))
 
 
 async def refresh_instagram_tokens(ctx):

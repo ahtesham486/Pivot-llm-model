@@ -372,7 +372,12 @@ class EngineOrchestrator:
             from app.services.pipeline import Pipeline
             from app.services.sources import SourceService
 
-            metadata = await SourceService(self.db, self.redis, self.user_id).bootstrap()
+            sources = SourceService(self.db, self.redis, self.user_id)
+            metadata = (
+                await sources.bootstrap(force=True)
+                if self.context.get("force_refresh")
+                else await sources.bootstrap()
+            )
             leader_selection = await assign_curated_leaders(self.db, self.user_id)
             pipeline = Pipeline(self.db, self.redis, self.run)
             warnings = []

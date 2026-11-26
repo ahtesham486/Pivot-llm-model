@@ -318,18 +318,37 @@ class Pipeline:
                 f"Reused profile analysis from the {self._reuse_window_label()}; "
                 "skipped Graph/Apify refresh."
             ]
-        raw = await InstagramService().profile(
+        # Initial ingestion just fetched this authorized native profile. Reuse
+        # that observation briefly instead of fetching Graph and Apify again.
+        cached = account.profile or {}
+        observed = None
+        try:
+            observed = datetime.fromisoformat(cached.get("_observed_at", ""))
+            if observed.tzinfo is None:
+                observed = observed.replace(tzinfo=UTC)
+        except (ValueError, TypeError):
+            pass
+        fresh = bool(
+            not self.run.context.get("force_refresh")
+            and observed
+            and timedelta(0) <= now() - observed < timedelta(minutes=5)
+            and str(cached.get("user_id")) == str(account.ig_user_id)
+            and cached.get("username") == account.username
+        )
+        raw = cached if fresh else await InstagramService().profile(
             cipher().decrypt(account.encrypted_token.encode()).decode()
         )
         profile = normalize_profile(raw)
         warnings = []
-        try:
-            extra = await self.scraper.get_profile(account.username)
-            profile = profile.model_copy(update={"external_url": extra.external_url})
-        except ScrapeError:
-            warnings.append("Profile enrichment unavailable; Graph API profile used.")
+        if not fresh:
+            try:
+                extra = await self.scraper.get_profile(account.username)
+                profile = profile.model_copy(update={"external_url": extra.external_url})
+            except ScrapeError:
+                warnings.append("Profile enrichment unavailable; Graph API profile used.")
         result = {"profile": profile.model_dump(mode="json"), "metrics": profile_metrics(profile)}
-        account.profile = {**account.profile, **raw, "_observed_at": now().isoformat()}
+        if not fresh:
+            account.profile = {**account.profile, **raw, "_observed_at": now().isoformat()}
         from app.models.engine import EngineEvent
         from app.services.operations import finite_nonnegative
 
@@ -341,7 +360,7 @@ class Pipeline:
             )
         )
         if finite_nonnegative(followers) and not existing_counter:
-            stamp = now()
+            stamp = observed if fresh else now()
             self.db.add(
                 EngineEvent(
                     user_id=self.run.user_id,
