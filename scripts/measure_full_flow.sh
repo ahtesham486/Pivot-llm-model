@@ -87,29 +87,41 @@ get_api "Instagram sync status" "$BASE/api/v1/instagram/sync"
 if ! async_post "suggest" "$BASE/api/v1/influencers/suggest" \
   -H "Idempotency-Key: flow-suggest-$(date +%s)"
 then echo "FLOW_FAILED: influencer suggestion"; exit 1; fi
-SUGGESTED=$(python3 -c 'import json,sys
+SUGGESTIONS=$(python3 -c 'import json,sys
 try:
- d=json.load(sys.stdin); a=d.get("result",{}).get("analysis",{}); s=a.get("suggestions",[]); print(s[0].get("username","") if s else "")
-except Exception: print("")' <<< "$LAST_RESULT")
-if [ -n "$SUGGESTED" ]; then
-  echo "Suggested leader: $SUGGESTED"
+ d=json.load(sys.stdin); s=d.get("result",{}).get("analysis",{}).get("suggestions",[])
+ for x in s[:3]:
+  u=x.get("username","")
+  if u: print(u)
+except Exception: pass' <<< "$LAST_RESULT")
+
+INFLUENCER_ID="${INFLUENCER_ID:-}"
+LEADER_OK=0
+while IFS= read -r SUGGESTED; do
+  [ -n "$SUGGESTED" ] || continue
+  echo "Trying suggested leader: $SUGGESTED"
   if ! async_post "influencer_add" "$BASE/api/v1/influencers" \
-    -H "Content-Type: application/json" -d "{\"username\":\"$SUGGESTED\"}"
-  then echo "FLOW_FAILED: influencer add"; exit 1; fi
-  # The add job result contains the authoritative UUID. Do not infer it from
-  # a later list lookup, which can race with the worker or return stale rows.
-  INFLUENCER_ID=$(python3 -c 'import json,sys
+    -H "Content-Type: application/json" -d "{\"username\":\"$SUGGESTED\"}"; then
+    echo "Leader add failed; trying next suggestion"
+    continue
+  fi
+  # The add job result contains the authoritative UUID.
+  CANDIDATE_ID=$(python3 -c 'import json,sys
 try: print(json.load(sys.stdin).get("result",{}).get("id", ""))
 except Exception: print("")' <<< "$LAST_RESULT")
-fi
+  [ -n "$CANDIDATE_ID" ] || continue
+  if async_post "influencer_analysis" "$BASE/api/v1/influencers/$CANDIDATE_ID/analyze" \
+    -H "Content-Type: application/json" -d '{"force_refresh":true}'; then
+    INFLUENCER_ID="$CANDIDATE_ID"
+    LEADER_OK=1
+    break
+  fi
+  echo "Leader scrape unavailable; removing failed candidate and trying next"
+  curl -fsS -X DELETE "$BASE/api/v1/influencers/$CANDIDATE_ID" \
+    -H "Authorization: Bearer $TOKEN" >/dev/null || true
+done <<< "$SUGGESTIONS"
 
-if [ -n "$INFLUENCER_ID" ]; then
-  if ! async_post "influencer_analysis" "$BASE/api/v1/influencers/$INFLUENCER_ID/analyze" \
-    -H "Content-Type: application/json" -d '{"force_refresh":true}'
-  then echo "FLOW_FAILED: influencer analysis"; exit 1; fi
-else
-  echo "FLOW_FAILED: influencer UUID missing after add"; exit 1
-fi
+[ "$LEADER_OK" -eq 1 ] || { echo "FLOW_FAILED: no suggested leader could be analyzed"; exit 1; }
 
 get_api "Creator DNA" "$BASE/api/v1/creator/dna"
 if ! async_post "daily3" "$BASE/api/v1/daily3/generate" \
