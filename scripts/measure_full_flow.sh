@@ -6,6 +6,7 @@ set -u
 
 BASE="${BASE:-https://pivot-api.duckdns.org}"
 SESSION_ID="${SESSION_ID:-}"
+INFLUENCER_ID="${INFLUENCER_ID:-}"
 if [ -z "$SESSION_ID" ]; then
   read -rp "OAuth session_id paste karo: " SESSION_ID
 fi
@@ -59,7 +60,16 @@ async_post() {
     result=$(curl -fsS "$BASE/api/v1/analysis/$job" -H "Authorization: Bearer $TOKEN") || result='{}'
     status=$(json_value status "$result")
     case "$status" in
-      completed|failed|cancelled) end=$(now_ms); show_time "$name ($status)" "$start" "$end"; printf '%s' "$result" > "$RUN_DIR/$name.json"; echo "$result" | head -c 500; echo; LAST_RESULT="$result"; return 0;;
+      completed|failed|cancelled)
+        end=$(now_ms)
+        show_time "$name ($status)" "$start" "$end"
+        printf '%s' "$result" > "$RUN_DIR/$name.json"
+        echo "$result" | head -c 500
+        echo
+        LAST_RESULT="$result"
+        [ "$status" = "completed" ]
+        return $?
+        ;;
     esac
     sleep 2
   done
@@ -69,38 +79,42 @@ get_api "Instagram account" "$BASE/api/v1/instagram/account"
 get_api "Questionnaire read" "$BASE/api/v1/questionnaire"
 put_questionnaire
 
-async_post "instagram_sync" "$BASE/api/v1/instagram/sync" \
+if ! async_post "instagram_sync" "$BASE/api/v1/instagram/sync" \
   -H "Content-Type: application/json" -H "Idempotency-Key: flow-sync-$(date +%s)" -d '{}'
+then echo "FLOW_FAILED: Instagram sync"; exit 1; fi
 get_api "Instagram sync status" "$BASE/api/v1/instagram/sync"
 
-async_post "suggest" "$BASE/api/v1/influencers/suggest" \
+if ! async_post "suggest" "$BASE/api/v1/influencers/suggest" \
   -H "Idempotency-Key: flow-suggest-$(date +%s)"
+then echo "FLOW_FAILED: influencer suggestion"; exit 1; fi
 SUGGESTED=$(python3 -c 'import json,sys
 try:
  d=json.load(sys.stdin); a=d.get("result",{}).get("analysis",{}); s=a.get("suggestions",[]); print(s[0].get("username","") if s else "")
 except Exception: print("")' <<< "$LAST_RESULT")
 if [ -n "$SUGGESTED" ]; then
   echo "Suggested leader: $SUGGESTED"
-  async_post "influencer_add" "$BASE/api/v1/influencers" \
+  if ! async_post "influencer_add" "$BASE/api/v1/influencers" \
     -H "Content-Type: application/json" -d "{\"username\":\"$SUGGESTED\"}"
+  then echo "FLOW_FAILED: influencer add"; exit 1; fi
+  # The add job result contains the authoritative UUID. Do not infer it from
+  # a later list lookup, which can race with the worker or return stale rows.
+  INFLUENCER_ID=$(python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("result",{}).get("id", ""))
+except Exception: print("")' <<< "$LAST_RESULT")
 fi
 
-INFLUENCER_ID="${INFLUENCER_ID:-}"
-LIST=$(curl -fsS "$BASE/api/v1/influencers" -H "Authorization: Bearer $TOKEN")
-if [ -z "$INFLUENCER_ID" ] && [ -n "$SUGGESTED" ]; then
-  INFLUENCER_ID=$(python3 -c 'import json,sys
-try:
- u=sys.argv[1]; rows=json.load(sys.stdin); print(next((r["id"] for r in rows if r.get("username")==u),""))
-except Exception: print("")' "$SUGGESTED" <<< "$LIST")
-fi
 if [ -n "$INFLUENCER_ID" ]; then
-  async_post "influencer_analysis" "$BASE/api/v1/influencers/$INFLUENCER_ID/analyze" \
+  if ! async_post "influencer_analysis" "$BASE/api/v1/influencers/$INFLUENCER_ID/analyze" \
     -H "Content-Type: application/json" -d '{"force_refresh":true}'
+  then echo "FLOW_FAILED: influencer analysis"; exit 1; fi
+else
+  echo "FLOW_FAILED: influencer UUID missing after add"; exit 1
 fi
 
 get_api "Creator DNA" "$BASE/api/v1/creator/dna"
-async_post "daily3" "$BASE/api/v1/daily3/generate" \
+if ! async_post "daily3" "$BASE/api/v1/daily3/generate" \
   -H "Content-Type: application/json" -H "Idempotency-Key: flow-daily3-$(date +%s)" -d '{}'
+then echo "FLOW_FAILED: Daily 3"; exit 1; fi
 get_api "Daily 3 result" "$BASE/api/v1/daily3"
 
 echo "===== FLOW COMPLETE; raw job results: $RUN_DIR ====="
