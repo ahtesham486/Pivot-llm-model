@@ -2,7 +2,7 @@ import json
 import re
 from datetime import timedelta
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete
 
@@ -32,6 +32,13 @@ class ConnectInput(BaseModel):
 
 class RefreshInput(BaseModel):
     refresh_token: str
+
+
+class LogoutInput(BaseModel):
+    refresh_token: str = Field(
+        description="Current session's refresh token returned by login or token refresh.",
+        examples=["YOUR_REFRESH_TOKEN"],
+    )
 
 
 class Tokens(BaseModel):
@@ -117,6 +124,36 @@ async def refresh(body: RefreshInput, request: Request, db: DB):
     if not deleted.scalar_one_or_none():
         raise AppError("INVALID_TOKEN", "Refresh token was revoked or already used", 401)
     return await issue(db, claims["sub"])
+
+
+@router.post(
+    "/auth/logout",
+    status_code=204,
+    response_class=Response,
+    tags=["Auth"],
+    summary="Log out the current session",
+    responses={
+        204: {"description": "Refresh token revoked (or already revoked). No response body."},
+        401: {"description": "Refresh token is invalid, expired, or the wrong token type."},
+        429: {"description": "Authentication rate limit exceeded. Try again later."},
+    },
+)
+async def logout(body: LogoutInput, request: Request, db: DB):
+    """Revoke this refresh token. Clients must also discard both local tokens.
+
+    Existing access JWTs remain valid until expiry. Other sessions and the
+    Instagram connection are preserved. A repeat logout is a successful no-op.
+    No access token is required, so logout also works after access JWT expiry.
+    """
+    await auth_limit(request)
+    claims = decode(body.refresh_token, "refresh")
+    await db.execute(
+        delete(RefreshToken).where(
+            RefreshToken.id == claims["jti"], RefreshToken.user_id == claims["sub"]
+        )
+    )
+    await db.commit()
+    return Response(status_code=204)
 
 
 @router.get("/me", tags=["User"])

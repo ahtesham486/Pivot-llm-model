@@ -1,5 +1,12 @@
 # Pivot API workflows
 
+Logout: `POST /api/v1/auth/logout` with JSON `{"refresh_token":"<current refresh token>"}`.
+Returns `204 No Content`; repeating a valid-token logout is a successful no-op.
+No bearer token is required. The client must then clear its access/refresh tokens
+and stop authenticated polling/streams. Only the supplied refresh token is revoked;
+other sessions and Instagram data remain intact. Existing access JWTs remain valid
+until expiry. Invalid/expired credentials return `401`, missing input returns `422`.
+
 Import `Pivot-Engine.postman_collection.json` and one `Pivot-*.postman_environment.json` template. This is the canonical complete API inventory; legacy Instagram collections are retained for compatibility.
 
 **Flutter developers:** every request’s keys, Dart types, and possible values — [FLUTTER-API-GUIDE.md](FLUTTER-API-GUIDE.md) (regenerate with `python scripts/gen_flutter_api_guide.py`).
