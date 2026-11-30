@@ -7,7 +7,8 @@ set -u
 BASE="${BASE:-https://pivot-api.duckdns.org}"
 SESSION_ID="${SESSION_ID:-}"
 INFLUENCER_ID="${INFLUENCER_ID:-}"
-if [ -z "$SESSION_ID" ]; then
+TOKEN="${TOKEN:-}"
+if [ -z "$TOKEN" ] && [ -z "$SESSION_ID" ]; then
   read -rp "OAuth session_id paste karo: " SESSION_ID
 fi
 
@@ -30,11 +31,15 @@ show_time() {
 
 echo "===== PIVOT FULL FLOW TIMING ====="
 
-START=$(now_ms)
-CLAIM=$(curl -fsS "$BASE/api/v1/auth/session/$SESSION_ID") || { echo "OAuth session claim failed"; exit 1; }
-TOKEN=$(json_value access_token "$CLAIM")
-END=$(now_ms); show_time "OAuth session claim" "$START" "$END"
-[ -n "$TOKEN" ] || { echo "$CLAIM"; exit 1; }
+if [ -z "$TOKEN" ]; then
+  START=$(now_ms)
+  CLAIM=$(curl -fsS "$BASE/api/v1/auth/session/$SESSION_ID") || { echo "OAuth session claim failed"; exit 1; }
+  TOKEN=$(json_value access_token "$CLAIM")
+  END=$(now_ms); show_time "OAuth session claim" "$START" "$END"
+  [ -n "$TOKEN" ] || { echo "$CLAIM"; exit 1; }
+else
+  echo "Using existing access token; OAuth session claim skipped"
+fi
 
 get_api() {
   name="$1"; url="$2"; start=$(now_ms)
