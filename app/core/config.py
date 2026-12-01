@@ -70,6 +70,11 @@ class Settings(BaseSettings):
     max_reel_duration_seconds: float = Field(default=30, gt=0, le=600)
     apify_max_charge_usd: float = Field(default=5.0, gt=0)
     scrape_cache_ttl_seconds: int = 86400
+    # Trend acquisition is intentionally small and env-configurable.
+    trend_max_hashtags: int = Field(default=1, ge=1, le=3)
+    trend_results_limit: int = Field(default=3, ge=3, le=50)
+    trend_refresh_hours: int = Field(default=24, ge=1, le=168)
+    trend_cache_ttl_seconds: int = Field(default=259200, ge=3600, le=2592000)
     # Linked analysis (profile/reels/influencers/deep-dive/audit) reuses prior step
     # results this many days. History and user memory are never deleted by this TTL.
     analysis_reuse_days: int = Field(default=7, ge=1, le=90)

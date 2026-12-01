@@ -3,9 +3,10 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
+from app.core.config import get_settings
 from app.core.errors import AppError
 from app.models.engine import SourceEvidence
-from app.models.entities import InstagramAccount, now
+from app.models.entities import InstagramAccount, Questionnaire, now
 from app.services.apify import ApifyService
 
 
@@ -30,14 +31,22 @@ class SourceService:
             "content_completeness": "pending_per_post_analysis",
         }
 
-    async def niche_hashtags(self, limit: int = 3) -> list[str]:
+    async def niche_hashtags(self, limit: int | None = None) -> list[str]:
         """Derive safe Instagram hashtag tokens from the creator profile niches."""
         from app.models.engine import CreatorProfile
 
+        limit = limit or get_settings().trend_max_hashtags
         profile = await self.db.scalar(
             select(CreatorProfile).where(CreatorProfile.user_id == self.user_id)
         )
         areas = list((profile.data or {}).get("content_areas") or []) if profile else []
+        if not areas:
+            questionnaire = await self.db.scalar(
+                select(Questionnaire).where(Questionnaire.user_id == self.user_id)
+            )
+            niche = (questionnaire.data or {}).get("niche") if questionnaire else None
+            if niche:
+                areas = [niche]
         tags: list[str] = []
         for area in areas:
             token = re.sub(r"[^a-z0-9]", "", str(area).lower())
@@ -45,8 +54,6 @@ class SourceService:
                 tags.append(token)
             if len(tags) >= limit:
                 break
-        if not tags:
-            tags = ["reels"]
         return tags[:limit]
 
     async def _identity(self):
@@ -55,23 +62,53 @@ class SourceService:
         )
 
     async def refresh(self, hashtags, *, commit: bool = True):
-        if not hashtags or len(hashtags) > 3:
-            raise AppError("TREND_QUERY", "Supply 1-3 niche-relevant hashtags", 422)
+        settings = get_settings()
+        if not hashtags or len(hashtags) > settings.trend_max_hashtags:
+            raise AppError(
+                "TREND_QUERY",
+                f"Supply 1-{settings.trend_max_hashtags} niche-relevant hashtags",
+                422,
+            )
         account = await self._identity()
         scraper = ApifyService(self.db, self.user_id, self.redis)
         results = []
         for hashtag in hashtags:
             if not re.fullmatch(r"[\w]{1,80}", hashtag, re.UNICODE):
                 raise AppError("TREND_QUERY", "Use hashtag text without URLs or #", 422)
+            cutoff = now() - timedelta(hours=settings.trend_refresh_hours)
+            cached = (
+                await self.db.scalars(
+                    select(SourceEvidence)
+                    .where(
+                        SourceEvidence.user_id == self.user_id,
+                        SourceEvidence.lane == "trend",
+                        SourceEvidence.data["topic"].as_string() == hashtag,
+                        SourceEvidence.observed_at >= cutoff,
+                    )
+                    .order_by(SourceEvidence.observed_at.desc())
+                    .limit(settings.trend_results_limit)
+                )
+            ).all()
+            if len(cached) >= settings.trend_results_limit:
+                results.extend(
+                    {
+                        "id": row.id,
+                        "external_id": row.external_id,
+                        "eligible": row.eligible,
+                        "reason": "cached_within_refresh_window",
+                    }
+                    for row in cached
+                )
+                continue
             rows = await scraper.scrape(
                 scraper.settings.apify_profile_actor,
                 {
                     "directUrls": [f"https://www.instagram.com/explore/tags/{hashtag}/"],
                     "resultsType": "posts",
-                    "resultsLimit": 20,
+                    "resultsLimit": settings.trend_results_limit,
                 },
                 "reel",
-                20,
+                settings.trend_results_limit,
             )
             for payload in rows:
                 code = payload.get("shortcode")
@@ -141,7 +178,7 @@ class SourceService:
                     prior.data, prior.observed_at, prior.expires_at = (
                         data,
                         captured,
-                        captured + timedelta(days=3),
+                        captured + timedelta(seconds=settings.trend_cache_ttl_seconds),
                     )
                     prior.eligible = False
                 else:
@@ -152,7 +189,7 @@ class SourceService:
                         format="reel",
                         data=data,
                         observed_at=captured,
-                        expires_at=captured + timedelta(days=3),
+                        expires_at=captured + timedelta(seconds=settings.trend_cache_ttl_seconds),
                         eligible=False,
                     )
                     self.db.add(prior)
@@ -193,7 +230,7 @@ class SourceService:
                         SourceEvidence.data["topic"].as_string() == hashtag,
                     )
                     .order_by(SourceEvidence.observed_at.desc())
-                    .limit(20)
+                    .limit(get_settings().trend_results_limit)
                 )
             ).all()
             fresh = [
