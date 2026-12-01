@@ -185,6 +185,14 @@ class ApifyService:
                     except Exception:
                         # Skip malformed actor rows instead of failing the whole influencer.
                         continue
+                if kind == "reel":
+                    max_duration = s.max_reel_duration_seconds
+                    normalized = [
+                        item
+                        for item in normalized
+                        if item.get("duration") is None
+                        or float(item["duration"]) <= max_duration
+                    ]
                 if kind == "profile" and any(p.get("is_private") for p in normalized):
                     raise ScrapeError("Only public Instagram profiles can be analyzed")
                 if kind == "reel" and not normalized:
@@ -327,11 +335,13 @@ class ApifyService:
         include_transcript = (
             self.settings.apify_include_transcript if with_transcripts is None else with_transcripts
         )
+        # Fetch lightweight metadata first. Transcript extraction is a paid
+        # per-audio-minute add-on, so it must only run after duration filtering.
         payload = {
             "username": [username],
             "resultsLimit": limit,
             "skipPinnedPosts": True,
-            "includeTranscript": include_transcript,
+            "includeTranscript": False,
             "includeDownloadedVideo": self.settings.apify_include_downloaded_video,
         }
         if self.settings.apify_include_shares_count:
@@ -342,12 +352,32 @@ class ApifyService:
             "reel",
             limit,
         )
-        reels = [ReelNormalized.model_validate(item) for item in data]
+        data = [
+            item
+            for item in data
+            if item.get("duration") is None
+            or float(item["duration"]) <= self.settings.max_reel_duration_seconds
+        ]
+        if include_transcript and data:
+            transcript_rows = await self._transcript_rows(
+                [item["shortcode"] for item in data if item.get("shortcode")]
+            )
+            transcripts = {item.shortcode: item.transcript for item in transcript_rows}
+            data = [
+                {**item, "transcript": transcripts.get(item.get("shortcode"))}
+                for item in data
+            ]
+        reels = [
+            ReelNormalized.model_validate(item)
+            for item in data
+            if item.get("duration") is None
+            or float(item["duration"]) <= self.settings.max_reel_duration_seconds
+        ]
         return sorted(
             reels, key=lambda r: r.timestamp.timestamp() if r.timestamp else 0, reverse=True
         )[:limit]
 
-    async def get_reel_transcripts(self, shortcodes_or_urls):
+    async def _transcript_rows(self, shortcodes_or_urls):
         if not shortcodes_or_urls:
             return []
         urls = [
@@ -360,14 +390,43 @@ class ApifyService:
             self.settings.apify_reel_actor,
             {
                 "username": urls,
-                "resultsLimit": 1,
+                "resultsLimit": len(urls),
                 "includeTranscript": self.settings.apify_include_transcript,
                 "includeDownloadedVideo": self.settings.apify_include_downloaded_video,
             },
             "reel",
             len(urls),
         )
-        return [ReelNormalized.model_validate(item) for item in data]
+        return [
+            ReelNormalized.model_validate(item)
+            for item in data
+            if item.get("duration") is None
+            or float(item["duration"]) <= self.settings.max_reel_duration_seconds
+        ]
+
+    async def get_reel_transcripts(self, shortcodes_or_urls):
+        """Fetch transcripts only after a non-billable duration preflight."""
+        if not shortcodes_or_urls:
+            return []
+        urls = [
+            value
+            if value.startswith("https://www.instagram.com/reel/")
+            else f"https://www.instagram.com/reel/{value}/"
+            for value in shortcodes_or_urls
+        ]
+        metadata = await self.scrape(
+            self.settings.apify_reel_actor,
+            {
+                "username": urls,
+                "resultsLimit": len(urls),
+                "includeTranscript": False,
+                "includeDownloadedVideo": self.settings.apify_include_downloaded_video,
+            },
+            "reel",
+            len(urls),
+        )
+        eligible = [item["shortcode"] for item in metadata if item.get("shortcode")]
+        return await self._transcript_rows(eligible)
 
     async def search(self, niche):
         # Profile search requires an authorized Instagram session. Hashtag/tag

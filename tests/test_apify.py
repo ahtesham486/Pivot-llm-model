@@ -46,7 +46,7 @@ async def test_fake_apify_cache_cost_limits_and_normalization(harness):
         second = await service.get_recent_reels("creator", 10)
         assert first == second
         assert first[0].likes_count is None
-        assert actor.start.call_count == 1
+        assert actor.start.call_count == 2
         assert actor.start.call_args.kwargs["max_items"] == 10
         assert (
             actor.start.call_args.kwargs["max_total_charge_usd"]
@@ -57,6 +57,37 @@ async def test_fake_apify_cache_cost_limits_and_normalization(harness):
         assert "signed" not in str(cached.data)
         with pytest.raises(ScrapeError):
             await service.get_recent_reels("creator", 999)
+
+
+async def test_reels_longer_than_configured_duration_are_excluded(harness):
+    client, factory, redis = harness
+    await register(client)
+    actor = Mock(start=AsyncMock(return_value={"id": "run"}))
+    run = Mock(
+        wait_for_finish=AsyncMock(
+            return_value={"status": "SUCCEEDED", "defaultDatasetId": "dataset"}
+        ),
+        abort=AsyncMock(),
+    )
+    dataset = Mock(
+        list_items=AsyncMock(
+            return_value=SimpleNamespace(
+                items=[
+                    {"shortCode": "SHORT", "videoDuration": 30},
+                    {"shortCode": "LONG", "videoDuration": 30.1},
+                ]
+            )
+        )
+    )
+    fake = Mock(
+        actor=Mock(return_value=actor),
+        run=Mock(return_value=run),
+        dataset=Mock(return_value=dataset),
+    )
+    async with factory() as db:
+        user_id = await db.scalar(select(User.id))
+        reels = await ApifyService(db, user_id, redis, fake).get_recent_reels("creator", 10)
+        assert [item.shortcode for item in reels] == ["SHORT"]
 
 
 async def test_private_profile_not_cached(harness):
@@ -111,7 +142,7 @@ async def test_accepted_actor_resumes_after_result_read_failure_without_new_star
         result = await ApifyService(db, user_id, redis, fake).get_recent_reels("creator", 10)
         assert result[0].shortcode == "RECOVERED"
         assert result[0].acquired_at.isoformat() == "2026-11-03T10:00:00+00:00"
-        assert actor.start.await_count == 1
+        assert actor.start.await_count == 2
         run.abort.assert_not_called()
 
 

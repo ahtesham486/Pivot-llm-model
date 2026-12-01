@@ -64,6 +64,10 @@ class Settings(BaseSettings):
     apify_memory_mb: int = Field(default=8192, ge=128, le=32768)
     apify_timeout_seconds: int = 360
     apify_max_results: int = Field(default=50, ge=1, le=100)
+    # Only reels at or below this duration are admitted to analysis/output.
+    # The provider may still inspect source items before this application-side
+    # filter runs; this is a content-scope guard, not an Apify billing cap.
+    max_reel_duration_seconds: float = Field(default=30, gt=0, le=600)
     apify_max_charge_usd: float = Field(default=5.0, gt=0)
     scrape_cache_ttl_seconds: int = 86400
     # Linked analysis (profile/reels/influencers/deep-dive/audit) reuses prior step
