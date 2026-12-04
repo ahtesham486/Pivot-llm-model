@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta, timezone
 
 import structlog
@@ -35,20 +36,45 @@ from app.services.metrics import metrics, profile_metrics
 
 
 # One public-reel existence check may take this long per handle. A single
-# metadata-only reel fetch (limit=1, no transcript) took ~10-30 s live, so
-# 60 s bounds a stalled actor run: one slow handle never stalls suggest.
-SUGGEST_REEL_CHECK_TIMEOUT_SECONDS = 60
+# metadata-only reel fetch (limit=1, no transcript) took ~10-30 s live
+# (Dec 4, 2026: parallel checks resolved within ~33 s wall), so 40 s
+# bounds a stalled actor run with headroom for a healthy slow check. A
+# timeout leaves the handle unverified (kept), never dropped.
+SUGGEST_REEL_CHECK_TIMEOUT_SECONDS = 40
+
+# Reel-check outcomes are cached per handle for 24 h, so repeat suggests
+# skip the Apify call entirely. Public-reel existence is public
+# information, so the key is global per handle, not per user. A cached
+# false still drops the handle; it expires after 24 h, so a handle that
+# gains public reels is re-checked the next day at the latest.
+SUGGEST_REEL_CHECK_CACHE_TTL_SECONDS = 24 * 3600
 
 
-async def filter_handles_with_public_reels(check, handles, *, timeout_seconds=60):
-    """Split handles into (kept, dropped, unverified) by public-reel check.
+def _reel_check_cache_key(handle):
+    return f"suggest:reel-check:{handle.lower()}"
+
+
+def _check_failure_reason(exc, timeout_seconds):
+    """Short failure reason for an unverified handle: exception type plus
+    one short message line, never a traceback."""
+    if isinstance(exc, TimeoutError):
+        return f"TimeoutError: no result within {timeout_seconds}s"
+    message = str(exc).strip().splitlines()[0][:120] if str(exc).strip() else ""
+    return f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+
+
+async def filter_handles_with_public_reels(check, handles, *, timeout_seconds=40):
+    """Split handles into (kept, dropped, unverified, unverified_reasons) by
+    public-reel check.
 
     check(handle) returns the handle's public reels (empty list = none).
     Checks run in parallel and are individually bounded. A check that
     raises or times out leaves the handle unverified — kept, not dropped,
     because an Apify outage must not empty suggest; only a clean
     zero-reel result drops a handle. Nothing is invented: a kept handle
-    proved it has at least one public reel.
+    proved it has at least one public reel. unverified_reasons maps each
+    unverified handle to its failure reason, so the next live run tells
+    us WHY a check failed instead of guessing.
     """
     results = await asyncio.gather(
         *(
@@ -58,14 +84,16 @@ async def filter_handles_with_public_reels(check, handles, *, timeout_seconds=60
         return_exceptions=True,
     )
     kept, dropped, unverified = [], [], []
+    unverified_reasons = {}
     for handle, outcome in zip(handles, results):
         if isinstance(outcome, BaseException):
             unverified.append(handle)
+            unverified_reasons[handle] = _check_failure_reason(outcome, timeout_seconds)
         elif outcome:
             kept.append(handle)
         else:
             dropped.append(handle)
-    return kept, dropped, unverified
+    return kept, dropped, unverified, unverified_reasons
 
 
 class Pipeline:
@@ -854,14 +882,45 @@ class Pipeline:
         # AsyncSession must never be shared across concurrent tasks (same
         # rule as the Daily 3 v2 lanes and the v6 batch ingest). Metadata
         # only — limit=1, no transcript, so this is the cheapest reliable
-        # existence check for >=1 public reel.
+        # existence check for >=1 public reel. The reel actor is the only
+        # way: the profile actor is a full actor run too, and the
+        # Instagram Graph API only covers the connected user's own
+        # account, not arbitrary public handles.
+        cache_key = _reel_check_cache_key(handle)
+        try:
+            cached = await self.redis.get(cache_key)
+        except Exception:
+            cached = None
+        if cached is not None:
+            try:
+                entry = json.loads(cached)
+            except (TypeError, ValueError):
+                entry = None
+            if isinstance(entry, dict) and isinstance(entry.get("has_reels"), bool):
+                # The filter only reads truthiness (empty = no reels), so
+                # a cached True is a one-element sentinel, never a reel.
+                return [True] if entry["has_reels"] else []
         from app.db.session import Session
 
         async with Session() as check_db:
             scraper = ApifyService(
                 check_db, self.run.user_id, self.redis, run_id=self.run.id
             )
-            return await scraper.get_recent_reels(handle, 1, with_transcripts=False)
+            reels = await scraper.get_recent_reels(handle, 1, with_transcripts=False)
+        try:
+            await self.redis.set(
+                cache_key,
+                json.dumps(
+                    {
+                        "has_reels": bool(reels),
+                        "checked_at": datetime.now(UTC).isoformat(),
+                    }
+                ),
+                ex=SUGGEST_REEL_CHECK_CACHE_TTL_SECONDS,
+            )
+        except Exception:
+            pass
+        return reels
 
     async def suggest(self):
         from app.schemas.audit import InfluencerSuggestions
@@ -933,7 +992,7 @@ class Pipeline:
         # be scraped. A handle is dropped only on a clean zero-reel
         # result; a failed or timed-out check keeps it (unverified) so an
         # Apify outage does not empty suggest.
-        kept, dropped, unverified = await filter_handles_with_public_reels(
+        kept, dropped, unverified, unverified_reasons = await filter_handles_with_public_reels(
             self._reel_check,
             [row["username"] for row in candidates],
             timeout_seconds=SUGGEST_REEL_CHECK_TIMEOUT_SECONDS,
@@ -942,6 +1001,7 @@ class Pipeline:
             "suggest_reel_check", run_id=self.run.id,
             kept=len(kept), dropped=len(dropped), unverified=len(unverified),
             dropped_usernames=dropped, unverified_usernames=unverified,
+            unverified_reasons=unverified_reasons,
         )
         if dropped and not kept and not unverified:
             return {

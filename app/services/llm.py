@@ -1072,12 +1072,34 @@ class LLMClient:
                         content_len=len(raw),
                         content_tail=_tail(raw),
                     )
-                    if repair == 1:
-                        last_error = AppError(
-                            "LLM_INVALID_OUTPUT",
-                            "Model failed schema validation after one repair",
-                            502,
-                        )
+                    if repair == 1 or finish_reason == "length":
+                        if finish_reason == "length":
+                            # A truncation cannot be repaired: the repair
+                            # note re-sends the broken output and the model
+                            # rambles again (Dec 4, 2026 live: a 125 s
+                            # analysis call hit the 8000-token cap, its
+                            # repair failed too, the fallback succeeded in
+                            # 7 s). Skip the repair round and go straight
+                            # to the next model.
+                            structlog.get_logger().info(
+                                "output_truncated",
+                                task=task,
+                                model=model,
+                                completion_tokens=usage.get("completion_tokens"),
+                                finish_reason=finish_reason,
+                            )
+                            last_error = AppError(
+                                "LLM_INVALID_OUTPUT",
+                                "Model output was truncated at the "
+                                "max_completion_tokens cap",
+                                502,
+                            )
+                        else:
+                            last_error = AppError(
+                                "LLM_INVALID_OUTPUT",
+                                "Model failed schema validation after one repair",
+                                502,
+                            )
                         invalid_output_error = last_error
                         break  # next model
                     structlog.get_logger().info(
