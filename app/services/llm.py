@@ -170,6 +170,50 @@ def ground_identity_observations(parsed, data):
     return kept, dropped
 
 
+def ground_engine_idea_references(parsed, data):
+    """Fill an empty or ungrounded EngineIdea content.references list from
+    the frozen evidence supplied to the call, instead of failing the whole
+    call on a too_short references list.
+
+    Live failure, Dec 4 2026, job 6fca8083 (DB llm_calls): 11 of 12
+    engine_idea calls failed with path ["references"], type "too_short",
+    "List should have at least 1 item after validation, not 0" — the model
+    returns content.references = []. ContentPiece.references has
+    min_length=1, and EngineIdea validation runs inside llm.generate
+    BEFORE generation.py overwrites content.references from the evidence
+    citations (generation.py generate()). The schema validator itself is
+    NOT changed — ContentPiece.model_validate still requires at least one
+    reference. This only fills references with exact evidence ids already
+    in the frozen request — grounding, not weakening: nothing invented
+    is kept.
+    Returns the filled references list, or None when no fill is needed
+    (references already contains at least one exact evidence id).
+    """
+    content = parsed.get("content") if isinstance(parsed, dict) else None
+    if not isinstance(content, dict):
+        return None
+    evidence_ids = [
+        item["id"]
+        for item in (data or {}).get("evidence", []) or []
+        if isinstance(item, dict) and item.get("id")
+    ]
+    if not evidence_ids:
+        return None
+    evidence_set = set(evidence_ids)
+    refs = content.get("references")
+    if isinstance(refs, list) and any(
+        isinstance(ref, str) and ref in evidence_set for ref in refs
+    ):
+        return None
+    cited = []
+    for citation in parsed.get("evidence") or []:
+        if isinstance(citation, dict):
+            source_id = citation.get("source_id")
+            if source_id in evidence_set and source_id not in cited:
+                cited.append(source_id)
+    return cited or list(evidence_ids)
+
+
 def extract_json_object(content: str) -> str:
     """Pull a JSON object out of raw model text (fences, prose wrappers)."""
     text = (content or "").strip()
@@ -743,6 +787,23 @@ class LLMClient:
                                 )
                                 if note not in limits:
                                     limits.append(note)
+                    if schema.__name__ == "EngineIdea" and isinstance(parsed, dict):
+                        filled_references = ground_engine_idea_references(parsed, data)
+                        if filled_references is not None:
+                            structlog.get_logger().info(
+                                "engine_idea_references_filled",
+                                task=task,
+                                model=model,
+                                filled=len(filled_references),
+                                ids=[ref[:8] for ref in filled_references],
+                            )
+                            parsed = {
+                                **parsed,
+                                "content": {
+                                    **parsed.get("content", {}),
+                                    "references": filled_references,
+                                },
+                            }
                     output = schema.model_validate(parsed, context={"source": data})
                     finite_json(output.model_dump(mode="json"))
                     limitations = getattr(output, "limitations", None)

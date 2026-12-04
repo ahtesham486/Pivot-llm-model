@@ -452,25 +452,45 @@ class GenerationService:
                         "start_seconds": 3,
                         "end_seconds": 12,
                         "role": "body",
-                        "text": f"Here is the practical version of {topic}.",
+                        "text": (
+                            f"Say the first step out loud in your own words — {topic} starts "
+                            "with one small action — and show it on screen as you do it, "
+                            "so viewers can copy the exact move."
+                        ),
                     },
                     {
                         "start_seconds": 12,
                         "end_seconds": 20,
                         "role": "payoff",
-                        "text": f"Use this once today and note what changed for {topic}.",
+                        "text": (
+                            f"Try {topic} once today, then note what changed — what worked, "
+                            "what felt hard, and what you would do differently next time."
+                        ),
                     },
                     {
                         "start_seconds": 20,
                         "end_seconds": 24,
                         "role": "cta",
-                        "text": "Follow for the next breakdown.",
+                        "text": (
+                            "Follow for the next breakdown and comment with the one step "
+                            "you tried today."
+                        ),
                     },
                 ],
-                "shot_list": ["Face-to-camera opener", "B-roll supporting the tip", "End card CTA"],
-                "on_screen_text": [topic, "Try this today"],
+                "shot_list": [
+                    "Face-to-camera hook, close-up, looking straight at the lens",
+                    "Hands and screen demo: show the first step on camera while you say it out loud",
+                    "Result close-up: show what you tried today and what changed",
+                    "End-card CTA: face-to-camera, point to the follow button and ask viewers to comment",
+                ],
+                "on_screen_text": [
+                    topic,
+                    "Step 1: say it and show it",
+                    "Tried it today — what changed?",
+                    "Follow + comment your step",
+                ],
                 "audio_music_suggestion": "Original speech; no trending sound claimed.",
-                "cta": "Follow for the next breakdown.",
+                "cta": "Follow for the next breakdown and comment with the step you tried today.",
                 "caption": f"{topic}. Built from your {lane} evidence.",
                 "description": angle,
                 "hashtags": [

@@ -36,3 +36,11 @@ Then include body, payoff and CTA beats with increasing, non-overlapping times. 
 ends exactly at estimated_duration_seconds. Never use a 0-5 or 0-2 opening beat.
 Use the exact evidence[].id UUID as citation.source_id, not a shortcode, post URL, title or handle.
 Do not copy any source verbatim. Respect format and objective; no source substitution or future trends.
+content.references MUST contain at least one exact evidence[].id UUID copied verbatim from the
+evidence list in this request; never return an empty references list and never invent an ID. If
+you cited an evidence item anywhere in the package, its exact ID belongs in content.references.
+Scene breakdown detail: every script beat's text must be the full word-for-word spoken lines for
+that beat, not a one-line summary of what the beat is about. shot_list must give one concrete shot
+per beat (camera/framing plus exactly what is visible on screen), and on_screen_text must match
+the beats in order, so a creator can shoot the reel from this package alone without guessing what
+to say or show.
