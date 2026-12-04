@@ -24,13 +24,16 @@ async def test_fallback_outage_does_not_retry_exhausted_invalid_output(monkeypat
     )
     monkeypatch.setattr(client, "_models_for", lambda task: ["primary", "fallback"])
     invalid = {"choices": [{"message": {"content": "{}"}}]}
+    # New budget: 1 initial + 1 repair per model. Primary burns both on
+    # invalid output, fallback fails transport once: 3 calls total, and
+    # the exhausted validation still wins over the transport error.
     client.request = AsyncMock(
-        side_effect=[invalid, invalid, invalid, AppError("LLM_UNAVAILABLE", "offline", 503)]
+        side_effect=[invalid, invalid, AppError("LLM_UNAVAILABLE", "offline", 503)]
     )
     with pytest.raises(AppError) as error:
         await client.generate("recommendations", {}, Recommendations)
     assert error.value.code == "LLM_INVALID_OUTPUT"
-    assert client.request.await_count == 4
+    assert client.request.await_count == 3
 
 
 @respx.mock

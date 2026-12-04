@@ -47,6 +47,98 @@ async def wake_next_job(redis, user_id, finished_run_id):
                 return
 
 
+async def _set_step_progress(run_id, step, progress, stage):
+    """Write an intermediate progress value from a fresh session.
+
+    The outer run_step session is busy inside Pipeline.execute(), so a
+    separate short-lived session is the only safe way to surface
+    progress while the step runs. Progress only moves forward, only
+    while the step is still running, and the time-based watcher (see
+    _run_pipeline_with_progress) never overwrites a real stage label.
+    Progress is telemetry: any failure here is swallowed, never a
+    reason to fail the step.
+    """
+    try:
+        async with Session() as db:
+            run = await db.get(AuditRun, run_id)
+            if not run or run.status != "running":
+                return
+            state = dict((run.steps or {}).get(step) or {})
+            if state.get("status") != "running":
+                return
+            current = state.get("progress", 0)
+            if current > progress:
+                return
+            if current == progress and state.get("stage") == stage:
+                return
+            if stage == "working" and state.get("stage") not in (None, "claimed", "working"):
+                return
+            state.update(progress=max(current, progress), stage=stage)
+            run.steps = {**run.steps, step: state}
+            run.updated_at = now()
+            await db.commit()
+            structlog.get_logger().info(
+                "job_progress",
+                run_id=run_id,
+                step=step,
+                progress=state["progress"],
+                stage=stage,
+            )
+    except Exception:
+        pass
+
+
+def _progress_reporter(run_id, step):
+    """Async (progress, stage) callable handed to Pipeline/Orchestrator."""
+
+    async def report(progress, stage):
+        await _set_step_progress(run_id, step, progress, stage)
+
+    return report
+
+
+async def _run_pipeline_with_progress(db, redis, run, step):
+    """Run Pipeline.execute(step) with real stage progress.
+
+    The ENGINE step reports real sub-steps (evidence 25, candidates 50,
+    each card 58/67/75) via on_progress. For steps with no stage hooks,
+    a watcher advances 25 -> 40 -> 55 -> 70 every 30 s with stage
+    "working" so the poller never sits at 10 for minutes; it stops the
+    moment a real stage is reported. The watcher is cancelled when the
+    pipeline finishes, and the pipeline task is cancelled (and awaited)
+    if the outer wait_for times out — it must not keep running LLM
+    calls after the worker has moved on.
+    """
+    pipeline = Pipeline(db, redis, run, on_progress=_progress_reporter(run.id, step))
+
+    async def _watch():
+        pct = 10
+        while not task.done():
+            await asyncio.sleep(30)
+            if task.done():
+                break
+            pct = min(70, pct + 15)
+            await _set_step_progress(run.id, step, pct, "working")
+
+    task = asyncio.create_task(pipeline.execute(step))
+    watcher = asyncio.create_task(_watch())
+    try:
+        return await task
+    except asyncio.CancelledError:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        raise
+    finally:
+        watcher.cancel()
+        try:
+            await watcher
+        except asyncio.CancelledError:
+            pass
+
+
 async def run_step(ctx, run_id, step):
     started = monotonic()
     redis = ctx["redis"]
@@ -55,11 +147,30 @@ async def run_step(ctx, run_id, step):
         if not run or run.status in {"cancelled", "completed", "failed"}:
             return
         user_id = run.user_id
-        # Serialize this user's jobs and memory merges across all worker processes.
-        # Keep lock TTL above the step timeout (1500s) but short enough that a
-        # crashed worker cannot block the same user for half an hour.
-        lock = redis.lock(f"worker:user:{run.user_id}", timeout=1600, blocking_timeout=1)
+        # Short claim lock only. The old code held worker:user:{id} for the
+        # whole step (TTL 1600 s) including up to 1500 s of Apify/LLM work,
+        # so a second job for the same user returned immediately with
+        # user_lock_busy (Dec 4 job f46bd048) and only got retried by the
+        # 30 s recover_jobs cron. Claiming a step is a fast DB write, so a
+        # 30 s TTL is ample; the lock is released as soon as the step is
+        # claimed and committed below. The long work then runs unlocked;
+        # the final result write re-reads the row with_for_update, which
+        # is what serialises concurrent writers for this run.
+        # Trade-off, stated honestly: two same-user jobs can now run their
+        # LLM work at the same time (previously serialised). daily() reads
+        # today's DailySet before generating, so a duplicate pack is the
+        # worst case, and memory merges are upserts; the old behaviour
+        # blocked the second job for the whole step instead.
+        lock = redis.lock(f"worker:user:{run.user_id}", timeout=30, blocking_timeout=1)
+        claim_released = False
         if not await lock.acquire():
+            # Always-on warning, not debug-gated: the Dec 4 logs only
+            # showed this when API_DEBUG_LOGGING was on, so TINA could
+            # not see why the second job was stuck.
+            structlog.get_logger().warning(
+                "job_lock_busy", run_id=run_id, kind=run.kind, step=step,
+                status=run.status, reason="user_lock_busy",
+            )
             if debug_enabled() and initial_job(run):
                 debug_emit("job_debug_waiting", job_id=run_id, kind=run.kind, step=step,
                            status=run.status, reason="user_lock_busy")
@@ -119,10 +230,23 @@ async def run_step(ctx, run_id, step):
                 }
                 await db.commit()
                 return
-            state.update(status="running", progress=10, attempts=state.get("attempts", 0) + 1)
+            state.update(
+                status="running", progress=10, stage="claimed",
+                attempts=state.get("attempts", 0) + 1,
+            )
             run.steps = {**run.steps, step: state}
             run.status, run.updated_at = "running", now()
             await db.commit()
+            structlog.get_logger().info(
+                "job_step_started", run_id=run_id, kind=run.kind, step=step,
+                attempt=state["attempts"], progress=10, stage="claimed",
+            )
+            # Release the claim lock BEFORE the long work (see above).
+            try:
+                await lock.release()
+                claim_released = True
+            except Exception:
+                pass
             try:
                 if debug_enabled() and initial_job(run):
                     debug_emit("job_debug_started", job_id=run_id, kind=run.kind, step=step,
@@ -150,19 +274,19 @@ async def run_step(ctx, run_id, step):
                             409,
                         )
                 result, warnings = await asyncio.wait_for(
-                    Pipeline(db, redis, run).execute(step), timeout=1500
+                    _run_pipeline_with_progress(db, redis, run, step), timeout=1500
                 )
                 await db.refresh(run, with_for_update=True)
                 if run.status == "cancelled":
                     return
                 if step == "QUESTIONNAIRE" and result is None:
                     run.status = "waiting_questionnaire"
-                    run.steps = {**run.steps, step: {**state, "status": "waiting", "progress": 0}}
+                    run.steps = {**run.steps, step: {**state, "status": "waiting", "progress": 0, "stage": "waiting_questionnaire"}}
                     await db.commit()
                     return
                 run.context = {**run.context, step: result, "result": result}
                 run.warnings = list(dict.fromkeys([*run.warnings, *warnings]))
-                run.steps = {**run.steps, step: {**state, "status": "completed", "progress": 100}}
+                run.steps = {**run.steps, step: {**state, "status": "completed", "progress": 100, "stage": "done"}}
                 run.status = (
                     "completed"
                     if all(v["status"] == "completed" for v in run.steps.values())
@@ -188,6 +312,10 @@ async def run_step(ctx, run_id, step):
                 }
                 run.updated_at = now()
                 await db.commit()
+                structlog.get_logger().info(
+                    "job_step_completed", run_id=run_id, kind=run.kind, step=step,
+                    progress=100, stage="done", status=run.status,
+                )
                 if debug_enabled() and initial_job(run):
                     debug_emit("job_debug_result", body=result, job_id=run_id, kind=run.kind,
                                step=step, status=run.status, warnings=run.warnings,
@@ -221,6 +349,7 @@ async def run_step(ctx, run_id, step):
                     step: {
                         **state,
                         "status": "pending" if retry else "failed",
+                        "stage": "failed",
                         "error": code,
                         "error_details": exc.details if isinstance(exc, AppError) else {},
                     },
@@ -265,15 +394,23 @@ async def run_step(ctx, run_id, step):
                         _defer_by=timedelta(seconds=10 * state["attempts"]),
                     )
         finally:
-            try:
-                await lock.release()
-            except Exception:
-                pass
-            else:
+            # The claim lock was usually already released before the long
+            # work; only release here if an early return happened before
+            # that point. wake_next_job runs in both cases: the next queued
+            # job can start as soon as this step finishes. (Old code woke
+            # only when lock.release() succeeded; with a 30 s claim TTL
+            # the release here is for the short claim only, and a woken job
+            # that still finds the lock busy just returns and is retried
+            # by recover_jobs, now with an always-on job_lock_busy log.)
+            if not claim_released:
                 try:
-                    await wake_next_job(redis, user_id, run_id)
+                    await lock.release()
                 except Exception:
-                    structlog.get_logger().warning("job_wakeup_failed", run_id=run_id)
+                    pass
+            try:
+                await wake_next_job(redis, user_id, run_id)
+            except Exception:
+                structlog.get_logger().warning("job_wakeup_failed", run_id=run_id)
             if run and debug_enabled() and initial_job(run):
                 debug_emit("job_debug_timing", job_id=run_id, kind=run.kind, step=step,
                            elapsed_ms=round((monotonic() - started) * 1000))

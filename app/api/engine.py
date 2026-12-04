@@ -486,6 +486,32 @@ async def start_onboarding_analysis(user: CurrentUser, db: DB, request: Request,
     return await engine_job(request, db, user.id, "bootstrap", {}, key)
 
 
+def _job_progress(row):
+    """Progress + stage of the currently running step, for the poller.
+
+    The job-status responses (GET /analysis/{job_id}, GET /audits/{id},
+    SSE streams) return run.steps verbatim, so the stage/progress fields
+    written by the worker surface there automatically. workspace/status
+    only listed id/kind/action/status, so it gets the same numbers here.
+    """
+    steps = row.steps or {}
+    for name, state in steps.items():
+        if isinstance(state, dict) and state.get("status") == "running":
+            return {
+                "step": name,
+                "progress": state.get("progress", 0),
+                "stage": state.get("stage", "running"),
+            }
+    for name, state in steps.items():
+        if isinstance(state, dict) and state.get("status") not in {"completed", None}:
+            return {
+                "step": name,
+                "progress": state.get("progress", 0),
+                "stage": state.get("stage", state.get("status")),
+            }
+    return {"step": None, "progress": 0, "stage": "queued"}
+
+
 async def workspace_snapshot(user_id: str, db) -> dict:
     """Single lightweight board used by SSE and polling (avoids multi-endpoint storms)."""
     from app.models.entities import AuditRun
@@ -544,6 +570,7 @@ async def workspace_snapshot(user_id: str, db) -> dict:
                 "kind": row.kind,
                 "action": (row.context or {}).get("action"),
                 "status": row.status,
+                **_job_progress(row),
             }
             for row in active
         ],

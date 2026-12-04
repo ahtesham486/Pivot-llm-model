@@ -581,7 +581,10 @@ async def test_nonfinite_model_measurements_never_escape_repair_boundary(
         with pytest.raises(AppError) as error:
             await llm.generate("recommendations", {}, Measurement)
         assert error.value.code == "LLM_INVALID_OUTPUT"
-        assert llm.request.await_count == 3
+        # New budget: 1 initial attempt + 1 repair per model (was + 2 repairs).
+        # The point of the test is unchanged: a nonfinite value must fail
+        # with LLM_INVALID_OUTPUT, never escape as a "successful" output.
+        assert llm.request.await_count == 2
 
 
 async def test_deletion_closure_removes_frozen_brief_and_blocks_reused_sources(

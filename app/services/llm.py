@@ -18,8 +18,10 @@ from app.models.entities import LLMCall
 from app.services.llm_payload import (
     compact_analysis_payload,
     compact_deep_dive_payload,
+    compact_evidence_payload,
     text_was_clipped,
 )
+from app.services.llm_pricing import cost_usd, max_completion_tokens_for
 
 T = TypeVar("T", bound=BaseModel)
 PROMPTS = Path(__file__).resolve().parents[1] / "prompts"
@@ -98,6 +100,25 @@ def output_contract(schema, data):
     return contract
 
 
+def _is_reasoning_model(model: str) -> bool:
+    """Reasoning models (gpt-5/6, o-series) only accept the default temperature.
+
+    gpt-4.1-mini / gpt-4o-mini accept temperature=0. Newer reasoning models
+    reject a non-default temperature, so the payload omits it for them.
+    Live-test risk, not verified here: if OpenAI ever rejects temperature=0
+    for a model in this list, the 400 is now logged with status + body
+    (see request()) instead of failing silently.
+    """
+    name = (model or "").strip().lower()
+    return name.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
+
+
+def _tail(text: str, chars: int = 300) -> str:
+    """Last N chars of model output, for logs and the compact repair note."""
+    text = text or ""
+    return text[-chars:] if len(text) > chars else text
+
+
 def extract_json_object(content: str) -> str:
     """Pull a JSON object out of raw model text (fences, prose wrappers)."""
     text = (content or "").strip()
@@ -114,6 +135,16 @@ def extract_json_object(content: str) -> str:
     if start >= 0 and end > start:
         return text[start : end + 1]
     raise ValueError("no JSON object in model content")
+
+
+class _NonRetriableProviderError(Exception):
+    """Provider answered with a failure that retrying cannot fix
+    (bad key, unknown model, invalid payload, non-JSON body)."""
+
+    def __init__(self, status, body):
+        super().__init__(f"provider error (HTTP {status})")
+        self.status = status
+        self.body = body
 
 
 class LLMClient:
@@ -151,6 +182,14 @@ class LLMClient:
             return compact_analysis_payload(data, transcript_chars=chars)
         if task == "deep_dive":
             return compact_deep_dive_payload(data, transcript_chars=max(chars, 2000))
+        if task in {"engine_idea", "engine_candidates"}:
+            # The old code sent up to 50 evidence items per lane verbatim
+            # (full captions/transcripts, all metrics, all observations).
+            # Trim only the largest verbatim fields; ids, qualification,
+            # pattern_guard and metric values stay verbatim so evidence
+            # gating and citation validation still work on the original
+            # data (validation uses `data`, not this prepared copy).
+            return compact_evidence_payload(data)
         return data
 
     async def request(self, endpoint, payload):
@@ -204,19 +243,44 @@ class LLMClient:
                     await asyncio.sleep(delay)
                     continue
                 if response.status_code >= 400:
-                    raise ValueError(f"http_{response.status_code}")
+                    # Old code: ValueError(f"http_{status}") retried 3x, then
+                    # AppError("LLM_UNAVAILABLE", ...) from None — the status
+                    # and provider body were lost. A 400/401/404 will not fix
+                    # itself on retry (bad key, unknown model, bad payload),
+                    # so fail at once and keep the cause.
+                    raise _NonRetriableProviderError(
+                        response.status_code, response.text or ""
+                    )
                 data = response.json()
                 if not isinstance(data, dict):
-                    raise ValueError("non_object_response")
+                    raise _NonRetriableProviderError(None, "non_object_response")
                 if data.get("error"):
-                    raise ValueError("provider_error")
+                    raise _NonRetriableProviderError(
+                        response.status_code, json.dumps(data.get("error"), default=str)[:400]
+                    )
                 return data
+            except _NonRetriableProviderError as exc:
+                raise AppError(
+                    "LLM_UNAVAILABLE",
+                    f"Language model request failed (HTTP {exc.status})"
+                    if exc.status is not None
+                    else "Language model request failed (provider error)",
+                    502,
+                    http_status=exc.status,
+                    body=(exc.body or "")[:400],
+                    error_type="provider_error",
+                ) from exc
             except (httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
+                # Network errors and malformed JSON are the only retriable
+                # failures here; transport_attempts is recorded on the log.
                 last_error = exc
                 if attempt == 2:
                     raise AppError(
-                        "LLM_UNAVAILABLE", "Language model request failed", 502
-                    ) from None
+                        "LLM_UNAVAILABLE",
+                        "Language model request failed",
+                        502,
+                        error_type=type(last_error).__name__,
+                    ) from last_error
                 await asyncio.sleep(2**attempt)
         raise AppError("LLM_UNAVAILABLE", "Language model request failed", 502) from last_error
 
@@ -311,7 +375,18 @@ class LLMClient:
         )
         return {"text": text, "urls": unique_urls, "citations": citations}
 
-    async def log(self, task, model, usage, success):
+    async def log(
+        self,
+        task,
+        model,
+        usage,
+        success,
+        *,
+        error=None,
+        finish_reason=None,
+        content_len=None,
+        content_tail=None,
+    ):
         import hashlib
 
         source = PROMPTS / f"{task}.v1.md"
@@ -325,12 +400,28 @@ class LLMClient:
                     + source.read_bytes()
                 ).hexdigest()[:24]
             )
-        usage = {
-            **safe_usage(usage),
-            "adapter_version": INPUT_BOUNDARY_VERSION,
-            "transport_attempts": self.transport_attempts,
-            "retry_usage_complete": self.transport_attempts <= 1,
-        }
+        usage = dict(safe_usage(usage))
+        # Old code read usage.get("cost"), which OpenAI never returns, so
+        # every row logged cost=None and job totals were 0.0. Compute it
+        # from the token counts with the price table instead. Unknown
+        # models stay None on purpose — a made-up price would be worse.
+        cost = cost_usd(
+            model, usage.get("prompt_tokens"), usage.get("completion_tokens")
+        )
+        usage.update(
+            {
+                "adapter_version": INPUT_BOUNDARY_VERSION,
+                "transport_attempts": self.transport_attempts,
+                "retry_usage_complete": self.transport_attempts <= 1,
+                "cost": cost,
+                "cost_usd": cost,
+                "finish_reason": finish_reason,
+                "content_len": content_len,
+                "content_tail": content_tail,
+            }
+        )
+        if error is not None:
+            usage["error"] = error
         self.db.add(
             LLMCall(
                 user_id=self.user_id,
@@ -343,13 +434,24 @@ class LLMClient:
             )
         )
         await self.db.commit()
+        # This structlog line is the only thing in docker logs. The old
+        # line printed only task/model/success/total_tokens/cost, so a
+        # failed call showed as a bare `success=False` with no reason.
+        # Everything needed to diagnose it is now on this line.
         structlog.get_logger().info(
             "llm_call",
             task=task,
             model=model,
             success=success,
+            finish_reason=finish_reason,
+            prompt_tokens=usage.get("prompt_tokens"),
+            completion_tokens=usage.get("completion_tokens"),
             total_tokens=usage.get("total_tokens"),
-            cost=usage.get("cost"),
+            cost=cost,
+            latency_ms=usage.get("latency_ms"),
+            content_len=content_len,
+            content_tail=content_tail,
+            error=error,
         )
 
     async def generate(
@@ -399,6 +501,17 @@ class LLMClient:
             else "analysis"
         )
         models, route_version = await routed_models(self.db, workload, self._models_for(task))
+        # Only one fallback total, even if the config or a DB provider
+        # route lists more. Extra models were silently multiplying the
+        # retry budget (each one got its own repair loop).
+        if len(models) > 2:
+            structlog.get_logger().info(
+                "llm_models_capped",
+                task=task,
+                kept=models[:2],
+                dropped=models[2:],
+            )
+            models = models[:2]
         schema_version = hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest()
         system = (PROMPTS / "system.v1.md").read_text(encoding="utf-8")
         prompt = (PROMPTS / f"{task}.v1.md").read_text(encoding="utf-8")
@@ -440,13 +553,28 @@ class LLMClient:
         invalid_output_error: AppError | None = None
         for model in models:
             messages = [dict(m) for m in base_messages]
-            for repair in range(3):
+            # 1 initial attempt + 1 repair per model (old code: 1 + 2).
+            # With primary + one fallback that is at most 4 chat calls per
+            # generate() instead of 6; the outer orchestrator adds at most
+            # one more attempt (see orchestrator.daily), never a byte-
+            # identical third one.
+            for repair in range(2):
                 payload: dict = {
                     "model": model,
                     "messages": messages,
-                    "max_tokens": self.settings.llm_max_tokens,
+                    # Per-task cap (llm_pricing.py). The old shared
+                    # max_tokens=8000 applied to every task; engine_idea
+                    # gets 12000 headroom, short tasks get smaller caps.
+                    "max_completion_tokens": max_completion_tokens_for(task),
                     "response_format": {"type": "json_object"},
                 }
+                # JSON tasks must be deterministic: the old code set no
+                # temperature, so the provider default (1.0) applied and
+                # the same prompt could pass once and fail the next time.
+                # Reasoning models reject a non-default temperature, so
+                # they keep the provider default (see _is_reasoning_model).
+                if not _is_reasoning_model(model):
+                    payload["temperature"] = 0
                 if self.settings.llm_provider == "openrouter":
                     payload["reasoning"] = {"enabled": self.settings.llm_reasoning_enabled}
                 if self.settings.llm_structured_outputs:
@@ -479,6 +607,20 @@ class LLMClient:
                             "route_version": route_version,
                         },
                         False,
+                        error={
+                            "code": exc.code,
+                            "message": exc.message,
+                            **(exc.details or {}),
+                        },
+                    )
+                    structlog.get_logger().info(
+                        "llm_retry",
+                        task=task,
+                        model=model,
+                        reason="transport_failed",
+                        error_code=exc.code,
+                        http_status=(exc.details or {}).get("http_status"),
+                        fallback="next_model" if model != models[-1] else "none_left",
                     )
                     last_error = exc
                     break  # try next model
@@ -506,9 +648,12 @@ class LLMClient:
                             raise AppError(
                                 "JOB_CANCELLED", "Do not persist cancelled model output", 409
                             )
-                except AppError:
-                    await self.log(task, model, usage, False)
+                except AppError as consent_exc:
+                    await self.log(
+                        task, model, usage, False, error={"code": consent_exc.code}
+                    )
                     raise
+                raw = ""
                 try:
                     message = response["choices"][0]["message"]
                     if not isinstance(message, dict):
@@ -548,33 +693,94 @@ class LLMClient:
                             )[:20]
                         ]
                         if isinstance(validation_error, ValidationError)
-                        else [{"type": type(validation_error).__name__}]
+                        else [
+                            {
+                                "type": type(validation_error).__name__,
+                                # Old code kept only the class name, so a
+                                # JSON-decode failure gave no position or
+                                # message at all. The message is the model's
+                                # own parse error, safe to log.
+                                "message": str(validation_error)[:200],
+                            }
+                        ]
                     )
                     choices = response.get("choices") or []
                     if not isinstance(choices, list):
                         choices = []
+                    finish_reason = (
+                        choices[0].get("finish_reason")
+                        if choices and isinstance(choices[0], dict)
+                        else None
+                    )
+                    if finish_reason == "length":
+                        # The model was cut off by the output cap, not by a
+                        # schema mistake. Name it explicitly: a repair can
+                        # only help if the next attempt is shorter.
+                        failures = [
+                            {
+                                "type": "output_truncated",
+                                "message": (
+                                    "finish_reason=length: the model stopped "
+                                    "because it hit the max_completion_tokens "
+                                    "cap; produce a shorter complete JSON object"
+                                ),
+                            },
+                            *failures,
+                        ]
                     usage = {
                         **usage,
                         "validation_failures": failures,
-                        "finish_reason": choices[0].get("finish_reason")
-                        if choices and isinstance(choices[0], dict)
-                        else None,
+                        "finish_reason": finish_reason,
                     }
-                    await self.log(task, model, usage, False)
-                    if repair == 2:
+                    await self.log(
+                        task,
+                        model,
+                        usage,
+                        False,
+                        error={
+                            "validation_failures": len(failures),
+                            "finish_reason": finish_reason,
+                        },
+                        finish_reason=finish_reason,
+                        content_len=len(raw),
+                        content_tail=_tail(raw),
+                    )
+                    if repair == 1:
                         last_error = AppError(
                             "LLM_INVALID_OUTPUT",
-                            "Model failed schema validation after two repairs",
+                            "Model failed schema validation after one repair",
                             502,
                         )
                         invalid_output_error = last_error
                         break  # next model
+                    structlog.get_logger().info(
+                        "llm_retry",
+                        task=task,
+                        model=model,
+                        reason="validation_failed",
+                        failures=len(failures),
+                        finish_reason=finish_reason,
+                        fallback="repair_once",
+                    )
                     choices = response.get("choices")
                     first = choices[0] if isinstance(choices, list) and choices else {}
                     message = first.get("message", {}) if isinstance(first, dict) else {}
                     if not isinstance(message, dict):
                         message = {}
-                    assistant = {"role": "assistant", "content": message.get("content") or ""}
+                    # Compact repair: the old code re-sent the ENTIRE broken
+                    # assistant output plus the whole evidence payload, so
+                    # prompt tokens grew on every retry (Dec 4 logs:
+                    # 10,250 -> 11,472 -> 12,681 total tokens). Now the
+                    # assistant turn keeps only its reasoning_details and
+                    # a short note; the repair user message carries the
+                    # failures plus the last 300 chars of broken output.
+                    assistant = {
+                        "role": "assistant",
+                        "content": (
+                            "[Previous output withheld to save tokens; "
+                            "its last 300 chars are in the repair note.]"
+                        ),
+                    }
                     if message.get("reasoning_details") is not None:
                         assistant["reasoning_details"] = message["reasoning_details"]
                     messages.extend(
@@ -584,12 +790,30 @@ class LLMClient:
                                 "role": "user",
                                 "content": (PROMPTS / "repair.v1.md").read_text(encoding="utf-8")
                                 + "\nValidation issues:\n"
-                                + json.dumps(failures),
+                                + json.dumps(failures)
+                                + "\nBroken output tail (last 300 chars):\n"
+                                + _tail(raw),
                             },
                         ]
                     )
                     continue
-                await self.log(task, model, usage, True)
+                choices = response.get("choices") or []
+                finish_reason = (
+                    choices[0].get("finish_reason")
+                    if isinstance(choices, list)
+                    and choices
+                    and isinstance(choices[0], dict)
+                    else None
+                )
+                await self.log(
+                    task,
+                    model,
+                    usage,
+                    True,
+                    finish_reason=finish_reason,
+                    content_len=len(raw),
+                    content_tail=_tail(raw),
+                )
                 if model != models[0]:
                     structlog.get_logger().info("llm_fallback_used", task=task, model=model)
                 return output

@@ -34,11 +34,14 @@ from app.services.metrics import metrics, profile_metrics
 
 
 class Pipeline:
-    def __init__(self, db, redis, run):
+    def __init__(self, db, redis, run, on_progress=None):
         self.db, self.redis, self.run = db, redis, run
         self.s = get_settings()
         self.scraper = ApifyService(db, run.user_id, redis, run_id=run.id)
         self.llm = LLMClient(db, run.user_id, run.id)
+        # Optional async callable (progress, stage) reported by the ENGINE
+        # step's daily() at real sub-steps. Other steps ignore it.
+        self.on_progress = on_progress
 
     async def save_reels(self, reels, owner_type, leader_username=None):
         identity = await self.db.scalar(
@@ -931,7 +934,12 @@ class Pipeline:
     async def engine(self):
         from app.services.orchestrator import EngineOrchestrator
 
-        return await EngineOrchestrator(self.db, self.redis, self.run).execute(), []
+        return (
+            await EngineOrchestrator(
+                self.db, self.redis, self.run, on_progress=self.on_progress
+            ).execute(),
+            [],
+        )
 
     async def recommendations(self):
         """Generate 3 full ready-to-shoot content ideas (POST /recommendations)."""

@@ -22,10 +22,18 @@ from app.services.versions import VersionService
 
 
 class EngineOrchestrator:
-    def __init__(self, db, redis, run):
+    def __init__(self, db, redis, run, on_progress=None):
         self.db, self.redis, self.run = db, redis, run
         self.context = run.context
         self.user_id = run.user_id
+        # Optional async callable (progress, stage) used by daily() to
+        # report real sub-steps to the job poller. Other actions ignore
+        # it. Set by Pipeline.engine(); None keeps old behaviour.
+        self.on_progress = on_progress
+
+    async def _report(self, progress, stage):
+        if self.on_progress is not None:
+            await self.on_progress(progress, stage)
 
     async def execute(self):
         action = self.context["action"]
@@ -578,6 +586,7 @@ class EngineOrchestrator:
             for lane in missing:
                 if not evidence.get(lane):
                     evidence[lane] = await generator.evidence(lane)
+            await self._report(25, "evidence_ready")
             blocked = list((prior.data or {}).get("blocked_lanes") or [])
             blocked = [b for b in blocked if isinstance(b, dict) and b.get("lane") not in missing]
             cards = list(existing_cards)
@@ -601,7 +610,14 @@ class EngineOrchestrator:
                 )
                 data = None
                 last_code = "generation_failed"
-                for attempt, extra in enumerate(("", sanitize, sanitize)):
+                # Two attempts only. The old code had three, but attempts
+                # 2 and 3 were byte-identical (same sanitize instruction,
+                # concept=None in both), so the third re-spent the whole
+                # inner repair+fallback budget for nothing. LLM_INVALID_OUTPUT
+                # is not retried here at all: GenerationService.generate()
+                # already catches it and returns the deterministic fallback
+                # idea, so it never escapes to this loop in practice.
+                for attempt, extra in enumerate(("", sanitize)):
                     try:
                         data = await generator.generate(
                             lane,
@@ -620,7 +636,6 @@ class EngineOrchestrator:
                             "SUBJECT_CONFIRMATION_REQUIRED",
                             "RISK_POLICY_CONFLICT",
                             "PERSISTENT_CONSTRAINT_CONFLICT",
-                            "LLM_INVALID_OUTPUT",
                             "CONCEPT_CHANGED",
                             "SOURCE_MISMATCH",
                             "LLM_UNAVAILABLE",
@@ -651,6 +666,7 @@ class EngineOrchestrator:
                         "format_decision": candidate.get("format_decision"),
                     }
                 )
+                await self._report(50 + round(25 * len(cards) / 3), "card_saved")
             result = {
                 **(prior.data or {}),
                 "cards": cards,
@@ -742,6 +758,7 @@ class EngineOrchestrator:
                 )
             )
             await self.db.commit()
+        await self._report(25, "evidence_ready")
         weekly_execution = brief.data.get("weekly_strategy")
         effort_guidance = weekly_execution["day"] if weekly_execution else None
         if effort_guidance and effort_guidance["action"] == "rest":
@@ -801,6 +818,7 @@ class EngineOrchestrator:
                 max(pool, key=lambda row: row.get("selection_score", 0))
                 for pool in pools.values()
             ]
+        await self._report(50, "candidates_ready")
         for candidate in selected:
             lane = candidate["lane"]
             existing = await self.db.scalar(
@@ -835,18 +853,21 @@ class EngineOrchestrator:
                 "Stay generic unless the evidence already names the subject."
             )
             data = None
+            # Two attempts only; attempts 2 and 3 of the old code were
+            # byte-identical. LLM_INVALID_OUTPUT is not retried here:
+            # GenerationService.generate() already falls back to the
+            # deterministic idea inside, so it never escapes to this loop.
             soft_codes = {
                 "PROTECTED_SUBJECT_REVIEW_REQUIRED",
                 "SUBJECT_CONFIRMATION_REQUIRED",
                 "RISK_POLICY_CONFLICT",
                 "PERSISTENT_CONSTRAINT_CONFLICT",
-                "LLM_INVALID_OUTPUT",
                 "CONCEPT_CHANGED",
                 "SOURCE_MISMATCH",
                 "LLM_UNAVAILABLE",
             }
             last_code = "generation_failed"
-            for attempt, extra in enumerate(("", sanitize, sanitize)):
+            for attempt, extra in enumerate(("", sanitize)):
                 try:
                     data = await generator.generate(
                         lane,
@@ -882,6 +903,7 @@ class EngineOrchestrator:
             cards.append(
                 {"idea_id": idea.id, **data, "format_decision": candidate["format_decision"]}
             )
+            await self._report(50 + round(25 * len(cards) / 3), "card_saved")
         # Last-resort: never leave Daily 3 short of three cards for the demo path.
         have = {c.get("lane") for c in cards if isinstance(c, dict)}
         for lane in ("own", "leader", "trend"):
@@ -920,6 +942,7 @@ class EngineOrchestrator:
             await self.db.commit()
             exclude.append(data["content"])
             cards.append(data | {"idea_id": idea.id})
+            await self._report(50 + round(25 * len(cards) / 3), "card_saved")
             blocked = [b for b in blocked if b.get("lane") != lane]
             have.add(lane)
         result = {

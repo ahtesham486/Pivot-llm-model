@@ -157,3 +157,78 @@ def compact_deep_dive_payload(
             if isinstance(r, dict)
         ]
     return out
+
+
+# Evidence items carry these metric keys in practice (ingestion /
+# sources / learning): play/view/like/comment/share counts, plus the
+# pattern percentile for qualified patterns. Anything else is dropped
+# from the *prepared* copy only — validation still runs against the
+# original evidence, so a cited metric always checks out.
+_EVIDENCE_METRIC_KEYS = {
+    "play_count",
+    "view_count",
+    "likes_count",
+    "comments_count",
+    "shares_count",
+    "observed_percentile",
+    "independent_clusters",
+    "followers",
+}
+
+
+def _clip_list(items, *, limit: int, chars: int) -> list:
+    out = []
+    for item in (items or [])[:limit]:
+        if isinstance(item, str):
+            out.append(_clip(item, chars))
+        elif isinstance(item, dict):
+            out.append(
+                {k: (_clip(v, chars) if isinstance(v, str) else v) for k, v in item.items()}
+            )
+        else:
+            out.append(item)
+    return out
+
+
+def compact_evidence_item(item: dict[str, Any]) -> dict[str, Any]:
+    """Trim one engine evidence item. Ids, qualification, pattern_guard
+    and metric *values* stay verbatim; only long free text is excerpted."""
+    if not isinstance(item, dict):
+        return item
+    out = dict(item)
+    if "caption" in out:
+        out["caption"] = _clip(out.get("caption"), 500) or ""
+    if "transcript" in out:
+        out["transcript"] = _clip(out.get("transcript"), 800)
+    if "topic" in out:
+        out["topic"] = _clip(out.get("topic"), 200) or ""
+    metrics = out.get("metrics")
+    if isinstance(metrics, dict):
+        out["metrics"] = {k: v for k, v in metrics.items() if k in _EVIDENCE_METRIC_KEYS}
+    for key in ("content_observations", "caption_facts"):
+        if isinstance(out.get(key), list):
+            out[key] = _clip_list(out[key], limit=5, chars=300)
+    return out
+
+
+def compact_evidence_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Trim engine_idea / engine_candidates evidence before the LLM call.
+
+    The old code sent up to 50 evidence items per lane verbatim — full
+    captions and transcripts, every metric, every observation — inside a
+    single user message, and the repair loop then re-sent it again.
+    This trims only the largest verbatim fields. No token saving is
+    claimed here: measure it from the new prompt_tokens log after a
+    live run. The original `data` is untouched (deepcopy), so
+    evidence-gating, citation validation and candidate selection all
+    still run on the full evidence.
+    """
+    out = deepcopy(data)
+    if isinstance(out.get("evidence"), list):
+        out["evidence"] = [compact_evidence_item(item) for item in out["evidence"]]
+    if isinstance(out.get("exclude"), list):
+        out["exclude"] = [
+            compact_evidence_item(item) if isinstance(item, dict) else item
+            for item in out["exclude"]
+        ]
+    return out

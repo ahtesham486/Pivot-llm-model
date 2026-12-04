@@ -90,27 +90,36 @@ class Settings(BaseSettings):
     daily_regeneration_limit: int = Field(default=50, ge=1, le=1000)
     deep_dive_count: int = Field(default=3, ge=1, le=3)
     influencer_suggestions_enabled: bool = False
-    llm_provider: Literal["openai", "openrouter"] = "openrouter"
+    llm_provider: Literal["openai", "openrouter"] = "openai"
     openai_api_key: SecretStr = SecretStr("")
     openai_base_url: str = "https://api.openai.com/v1"
     openrouter_api_key: SecretStr = SecretStr("")
-    # Prefer fast free models for demo latency; fall back when a free pool is busy.
-    model_analysis: str = "nvidia/nemotron-3.5-super-vl:free"
-    model_audit: str = "nvidia/nemotron-3.5-super-vl:free"
-    model_memory: str = "nvidia/nemotron-3.5-super-vl:free"
-    # Responses API + web_search (OpenAI-hosted model; gpt-4o finds ranking-site handles better).
-    model_web_search: str = "gpt-4o"
+    # OpenAI-only defaults (TINA's env): gpt-4.1-mini where long context
+    # is needed (analysis via model_analysis, audit/engine_idea via
+    # model_audit, subject_audit via model_analysis), gpt-4o-mini for
+    # the small memory and web-search tasks. gpt-4o was $2.50/$10 per
+    # 1M tokens vs gpt-4o-mini $0.15/$0.60 for the same web-search job.
+    model_analysis: str = "gpt-4.1-mini"
+    model_audit: str = "gpt-4.1-mini"
+    model_memory: str = "gpt-4o-mini"
+    # Responses API + web_search (OpenAI-hosted model).
+    model_web_search: str = "gpt-4o-mini"
     llm_structured_outputs: bool = True
     model_embedding: str = "openai/text-embedding-3-small"
     embeddings_enabled: bool = False
     embedding_dimensions: int = 1536
     memory_top_k: int = 12
     llm_timeout_seconds: int = 180
+    # Legacy shared cap, kept for compatibility. The live output cap is
+    # per-task in app/services/llm_pricing.py (engine_idea 12000, audit
+    # 8000, subject_audit 3000, memory 2000). Do not lower this expecting
+    # shorter outputs; change the per-task table instead.
     llm_max_tokens: int = 8000
     # Reasoning doubles latency/tokens on free pools and causes intermittent timeouts.
     llm_reasoning_enabled: bool = False
-    # Comma-separated OpenRouter model IDs tried after the primary model fails.
-    llm_model_fallbacks: str = "openrouter/free"
+    # Comma-separated model IDs tried after the primary model fails.
+    # Only ONE fallback is tried, once (see app/services/llm.py).
+    llm_model_fallbacks: str = "gpt-4o-mini"
     # Truncate reel transcripts before LLM to avoid 80k+ token free-tier failures.
     llm_transcript_max_chars: int = Field(default=1600, ge=400, le=8000)
     rate_limit_per_minute: int = 300
