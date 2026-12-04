@@ -42,6 +42,11 @@ from app.services.metrics import metrics, profile_metrics
 # timeout leaves the handle unverified (kept), never dropped.
 SUGGEST_REEL_CHECK_TIMEOUT_SECONDS = 40
 
+# scrape() raises (never returns []) when zero reels survive — including
+# when the duration filter removes them all — so this exact message is
+# the "empty" signal. Anything else is a genuine failure.
+_NO_PUBLIC_REELS_MESSAGE = "No public reels were returned for this account"
+
 # Reel-check outcomes are cached per handle for 24 h, so repeat suggests
 # skip the Apify call entirely. Public-reel existence is public
 # information, so the key is global per handle, not per user. A cached
@@ -105,6 +110,11 @@ class Pipeline:
         # Optional async callable (progress, stage) reported by the ENGINE
         # step's daily() at real sub-steps. Other steps ignore it.
         self.on_progress = on_progress
+        # Handles retried after a no-reels ScrapeError during this
+        # suggest run, for the suggest_reel_check log line. Built
+        # lazily in _reel_check too: tests construct Pipeline via
+        # object.__new__ and bypass this __init__.
+        self._reel_check_retried: list[str] = []
 
     async def save_reels(self, reels, owner_type, leader_username=None):
         identity = await self.db.scalar(
@@ -877,13 +887,23 @@ class Pipeline:
                 self.db.info["request_idempotency_key"] = previous_key
         return {**result, "analysis_job_id": analysis.id}, []
 
+    async def _fetch_reels_once(self, handle):
+        from app.db.session import Session
+
+        async with Session() as check_db:
+            scraper = ApifyService(
+                check_db, self.run.user_id, self.redis, run_id=self.run.id
+            )
+            return await scraper.get_recent_reels(handle, 5, with_transcripts=False)
+
     async def _reel_check(self, handle):
         # One ApifyService per handle on its own DB session: the job's
         # AsyncSession must never be shared across concurrent tasks (same
         # rule as the Daily 3 v2 lanes and the v6 batch ingest). Metadata
-        # only — limit=1, no transcript, so this is the cheapest reliable
-        # existence check for >=1 public reel. The reel actor is the only
-        # way: the profile actor is a full actor run too, and the
+        # only — limit=5, no transcript, so this is the cheapest reliable
+        # existence check for >=1 public reel: with limit=1 a single
+        # over-duration reel emptied the result. The reel actor is the
+        # only way: the profile actor is a full actor run too, and the
         # Instagram Graph API only covers the connected user's own
         # account, not arbitrary public handles.
         cache_key = _reel_check_cache_key(handle)
@@ -900,13 +920,30 @@ class Pipeline:
                 # The filter only reads truthiness (empty = no reels), so
                 # a cached True is a one-element sentinel, never a reel.
                 return [True] if entry["has_reels"] else []
-        from app.db.session import Session
-
-        async with Session() as check_db:
-            scraper = ApifyService(
-                check_db, self.run.user_id, self.redis, run_id=self.run.id
-            )
-            reels = await scraper.get_recent_reels(handle, 1, with_transcripts=False)
+        try:
+            reels = await self._fetch_reels_once(handle)
+        except ScrapeError as exc:
+            # scrape() raises (never returns []) when zero reels survive,
+            # including when the duration filter removes them all — so
+            # before this fix the filter's drop path never fired live
+            # (Dec 4 2026: dropped=0 in both the v7 and v8 runs) and
+            # every no-reels handle was kept as "unverified". Retry once:
+            # a transient Apify failure resolves on the second call,
+            # while a genuinely empty account fails the same way twice.
+            # Any other error still raises, so the filter marks it
+            # unverified/kept instead of dropping it.
+            if str(exc).strip() != _NO_PUBLIC_REELS_MESSAGE:
+                raise
+            retried = getattr(self, "_reel_check_retried", None)
+            if retried is None:
+                retried = self._reel_check_retried = []
+            retried.append(handle)
+            try:
+                reels = await self._fetch_reels_once(handle)
+            except ScrapeError as retry_exc:
+                if str(retry_exc).strip() != _NO_PUBLIC_REELS_MESSAGE:
+                    raise
+                reels = []
         try:
             await self.redis.set(
                 cache_key,
@@ -936,7 +973,7 @@ class Pipeline:
         # Discovery starts from OpenAI web search. No catalogue, session
         # search or Instagram HTTP requests on this endpoint — but every
         # candidate handle is verified below with one metadata-only Apify
-        # reel fetch (limit=1, no transcript, no profile fetch), so only
+        # reel fetch (limit=5, no transcript, no profile fetch), so only
         # influencers with public reels are ever shown. Live, Dec 4 2026:
         # daveramsey was suggested, selected, and then failed bootstrap
         # with SCRAPE_ERROR "No public reels were returned for this
@@ -1002,6 +1039,7 @@ class Pipeline:
             kept=len(kept), dropped=len(dropped), unverified=len(unverified),
             dropped_usernames=dropped, unverified_usernames=unverified,
             unverified_reasons=unverified_reasons,
+            retried_after_no_reels=getattr(self, "_reel_check_retried", []),
         )
         if dropped and not kept and not unverified:
             return {

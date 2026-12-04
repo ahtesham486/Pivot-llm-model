@@ -357,6 +357,129 @@ def ground_engine_idea_script_roles(parsed):
     return [(old_role, target) for _beat, old_role, target in planned]
 
 
+# The validator's own number scan, mirrored exactly: validate_references
+# (engine_policy.py) strips commas from the rationale, then finds every
+# bare number with (?<!\w)\d+(?:\.\d+)? and requires its float to be an
+# exact cited metric value. This token regex matches the same numbers in
+# the original text, keeping comma-grouped numbers (e.g. "76,175") as
+# one token so the float comparison agrees with the validator.
+_RATIONALE_NUMBER_RE = re.compile(r"(?<!\w)\d[\d,]*(?:\.\d+)?")
+
+
+def _strip_uncited_numbers(text, cited):
+    """Remove number tokens from text whose value is not an exact cited
+    metric value. Returns (new_text, removed_count). A cited number is
+    kept verbatim; no number is ever replaced with a different number."""
+    if not isinstance(text, str):
+        return text, 0
+    removed = 0
+
+    def _replace(match):
+        nonlocal removed
+        token = match.group(0)
+        try:
+            value = float(token.replace(",", ""))
+        except ValueError:
+            return token
+        if value in cited:
+            return token
+        removed += 1
+        return ""
+
+    cleaned = _RATIONALE_NUMBER_RE.sub(_replace, text)
+    if removed:
+        cleaned = " ".join(cleaned.split())
+    return cleaned, removed
+
+
+def ground_rationale_numbers(item):
+    """Strip uncited numbers from one idea/candidate rationale, instead
+    of failing the whole call.
+
+    Live failure, Dec 4 2026, job 05c0b478 (DB llm_calls, 4 failed
+    engine_candidates rows identical): path [], value_error, "Value
+    error, Rationale contains a number without an exact metric
+    citation". validate_references requires every number in the
+    rationale (plus negative_reframe.mechanism_explanation) to be an
+    exact cited metric value, but the model writes follower/play counts
+    from memory — the candidates prompt already says so, and the
+    initial, repair, fallback initial and fallback repair all failed
+    the same way. The schema validator itself is NOT changed. This only
+    removes number tokens that match no cited metric value, leaving the
+    rest of the sentence untouched; a cited number is kept verbatim.
+    If the rationale becomes empty, that is left as-is: the validator
+    only scans a non-empty rationale, so an empty one validates.
+    Returns the number of number tokens removed.
+    """
+    if not isinstance(item, dict):
+        return 0
+    cited = set()
+    for citation in item.get("evidence") or []:
+        if not isinstance(citation, dict):
+            continue
+        if not citation.get("metric") or citation.get("value") is None:
+            continue
+        try:
+            cited.add(float(citation["value"]))
+        except (TypeError, ValueError):
+            continue
+    removed = 0
+    rationale = item.get("rationale")
+    if isinstance(rationale, str):
+        cleaned, count = _strip_uncited_numbers(rationale, cited)
+        if count:
+            item["rationale"] = cleaned
+            removed += count
+    reframe = item.get("negative_reframe")
+    if isinstance(reframe, dict):
+        explanation = reframe.get("mechanism_explanation")
+        if isinstance(explanation, str):
+            cleaned, count = _strip_uncited_numbers(explanation, cited)
+            if count:
+                reframe["mechanism_explanation"] = cleaned
+                removed += count
+    return removed
+
+
+ENGINE_IDEA_CATEGORIES = {"hook", "format", "topic", "timing", "audio", "negative"}
+
+
+def ground_engine_idea_category(parsed, data):
+    """Force the EngineIdea category to the selected recommendation's
+    category and ensure limitations is present, instead of failing.
+
+    Live failure, Dec 4 2026, job 05c0b478 (DB llm_calls, 4 failed
+    engine_idea rows, four different reasons): path ["category"]
+    literal_error (model returned a category outside the six allowed
+    values, twice), path [] "Preserve the selected recommendation
+    category" (model changed the category), and path ["limitations"]
+    missing "Field required" (model omitted the field). The schema
+    validator itself is NOT changed. The selected category comes from
+    the frozen request (data["selected_concept"]["category"] — the same
+    place the validator reads it), so overwriting with it is grounding,
+    not invention. If no selected category exists in the request, the
+    model's category is left alone so it fails honestly. A missing
+    limitations field is set to [] (the field has no min_length, so an
+    empty list validates); no limitation text is invented.
+    Returns the list of field names that were fixed.
+    """
+    if not isinstance(parsed, dict):
+        return []
+    fixed = []
+    selected = (data or {}).get("selected_concept") or {}
+    selected_category = selected.get("category") if isinstance(selected, dict) else None
+    if (
+        selected_category in ENGINE_IDEA_CATEGORIES
+        and parsed.get("category") != selected_category
+    ):
+        parsed["category"] = selected_category
+        fixed.append("category")
+    if not isinstance(parsed.get("limitations"), list):
+        parsed["limitations"] = []
+        fixed.append("limitations")
+    return fixed
+
+
 def extract_json_object(content: str) -> str:
     """Pull a JSON object out of raw model text (fences, prose wrappers)."""
     text = (content or "").strip()
@@ -985,6 +1108,34 @@ class LLMClient:
                                 renames=[
                                     f"{old} -> {new}" for old, new in grounded_roles
                                 ],
+                            )
+                    if schema.__name__ in {"EngineIdea", "CandidateBatch"} and isinstance(
+                        parsed, dict
+                    ):
+                        items = (
+                            [parsed]
+                            if schema.__name__ == "EngineIdea"
+                            else parsed.get("candidates") or []
+                        )
+                        removed_numbers = 0
+                        for item in items:
+                            if isinstance(item, dict):
+                                removed_numbers += ground_rationale_numbers(item)
+                        if removed_numbers:
+                            structlog.get_logger().info(
+                                "engine_idea_rationale_numbers_grounded",
+                                task=task,
+                                model=model,
+                                removed=removed_numbers,
+                            )
+                    if schema.__name__ == "EngineIdea" and isinstance(parsed, dict):
+                        fixed_fields = ground_engine_idea_category(parsed, data)
+                        if fixed_fields:
+                            structlog.get_logger().info(
+                                "engine_idea_category_grounded",
+                                task=task,
+                                model=model,
+                                fixed=fixed_fields,
                             )
                     output = schema.model_validate(parsed, context={"source": data})
                     finite_json(output.model_dump(mode="json"))

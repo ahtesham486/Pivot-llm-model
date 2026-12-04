@@ -19,3 +19,7 @@ Use no number in rationale unless it has an exact metric citation. Preserve the 
 creator constraints and language. No competitor identities, invented products, dishes, results or
 future trends. Respect all exclusion concepts. An unproven own sample is identity context, never
 proof of a winning personal pattern. Produce distinct topics/angles, not three copies.
+Rationale numbers: never write a number in the rationale unless it is an exact metric value already
+cited in the evidence citations (same value, same number) — no follower/play counts, years, or
+counts from memory. If a number has no exact citation, drop the number from the rationale rather
+than writing it.

@@ -48,3 +48,6 @@ the beats in order, so a creator can shoot the reel from this package alone with
 to say or show.
 content.hashtags MUST be exactly three groups with sizes "big", "mid" and "niche", each with at
 least one tag; never return fewer groups, never duplicate a size.
+category MUST be exactly the selected recommendation's category from the request; never invent or
+change it. limitations must always be present — an empty list is acceptable, omitting the field
+is not.
