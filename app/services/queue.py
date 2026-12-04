@@ -34,6 +34,25 @@ KIND_STEPS = {
 }
 
 
+def lock_key_for(kind, user_id):
+    """Redis single-flight lock key for a run.
+
+    Suggest runs get their own key: Pipeline.suggest() reads only the
+    questionnaire and calls OpenAI web search + the suggest LLM — it never
+    touches analysed posts, SourceEvidence, or account state, and writes
+    only its own job result. Holding the shared per-user lock for it made
+    the first-bootstrap autosuggestion screen wait ~2m51s behind 4 serial
+    ingest_content jobs (Dec 4 live run) for work it does not need.
+    Every other kind keeps the shared worker:user:{id} key: the whole-step
+    lock is what stopped the Dec 4 Daily 3 duplicate-attempt deadlock, and
+    the status-based single-flight guard in dispatch() still applies to
+    all kinds, suggest included.
+    """
+    if kind == "suggest":
+        return f"worker:suggest:{user_id}"
+    return f"worker:user:{user_id}"
+
+
 def admission_feature(action):
     return (
         "planner"
@@ -283,9 +302,13 @@ async def recover_jobs(ctx):
                 run.steps = healed
                 run.status = "queued"
                 run.updated_at = now()
-            # Drop a stale per-user lock so recovered work can start.
+            # Drop a stale lock so recovered work can start. The key
+            # matches the run's kind: suggest runs hold their own
+            # worker:suggest:{id} key (see lock_key_for), not the shared
+            # per-user key, so deleting the wrong one would leave a stuck
+            # suggest run locked forever — or free a running engine step.
             try:
-                await ctx["redis"].delete(f"worker:user:{run.user_id}")
+                await ctx["redis"].delete(lock_key_for(run.kind, run.user_id))
             except Exception:
                 pass
         if stuck:

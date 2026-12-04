@@ -77,6 +77,14 @@ class EngineOrchestrator:
             result = await IngestionService(
                 self.db, self.user_id, self.redis, self.run.id
             ).analyze_post(self.context["ingested_post_id"])
+        elif action == "ingest_batch":
+            # One Apify call for all shortcodes + parallel per-post
+            # analysis; see IngestionService.analyze_posts.
+            from app.services.ingestion import IngestionService
+
+            result = await IngestionService(
+                self.db, self.user_id, self.redis, self.run.id
+            ).analyze_posts(self.context["ingested_post_ids"])
         elif action == "caption_extract":
             from app.services.ingestion import IngestionService
 

@@ -514,8 +514,8 @@ def _job_progress(row):
 
 async def workspace_snapshot(user_id: str, db) -> dict:
     """Single lightweight board used by SSE and polling (avoids multi-endpoint storms)."""
-    from app.models.entities import AuditRun
     from app.models.engine import DailySet
+    from app.models.entities import AuditRun
 
     class _User:
         id = user_id

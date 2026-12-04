@@ -1,5 +1,6 @@
 """Instagram-first ingestion. Missing access/history stays explicit; no invented checkpoints."""
 
+import asyncio
 import re
 from copy import deepcopy
 from datetime import datetime, timedelta
@@ -589,6 +590,7 @@ class IngestionService:
                         "caption_extraction_state": "pending",
                     }
 
+            to_admit = []
             for row in admission_rows:
                 # Existing durable checkpoint makes replay free from duplicate jobs.
                 key = "ingestion-admission:" + fingerprint([row.id, row.data["analysis_revision"]])
@@ -598,18 +600,52 @@ class IngestionService:
                     )
                 )
                 if not existing:
-                    job = await create_job(
-                        self.db,
-                        self.redis,
-                        self.user_id,
-                        "engine",
-                        {
-                            "action": "ingest_content",
-                            "ingested_post_id": row.id,
-                            "ingestion_admission": True,
-                        },
-                        commit=False,
+                    to_admit.append((row, key))
+            if len(to_admit) == 1:
+                row, key = to_admit[0]
+                job = await create_job(
+                    self.db,
+                    self.redis,
+                    self.user_id,
+                    "engine",
+                    {
+                        "action": "ingest_content",
+                        "ingested_post_id": row.id,
+                        "ingestion_admission": True,
+                    },
+                    commit=False,
+                )
+                self.db.add(
+                    EngineEvent(
+                        user_id=self.user_id,
+                        event_key=key,
+                        kind="ingestion_admission",
+                        subject_id=row.id,
+                        data={"job_id": job.id, "revision": row.data["analysis_revision"]},
                     )
+                )
+                row.data = {**row.data, "analysis_job_id": job.id}
+            elif len(to_admit) > 1:
+                # One batch job instead of one ingest_content job per post:
+                # each single-post job pays a full Apify actor run (~21 s)
+                # plus an analysis LLM call (~13 s), serially behind the
+                # per-user lock — 4 posts cost ~140 s on first bootstrap.
+                # The batch makes one Apify call for all shortcodes and
+                # analyses the posts in parallel (see analyze_posts); one
+                # checkpoint EngineEvent per row keeps replay idempotent.
+                job = await create_job(
+                    self.db,
+                    self.redis,
+                    self.user_id,
+                    "engine",
+                    {
+                        "action": "ingest_batch",
+                        "ingested_post_ids": [str(row.id) for row, _ in to_admit],
+                        "ingestion_admission": True,
+                    },
+                    commit=False,
+                )
+                for row, key in to_admit:
                     self.db.add(
                         EngineEvent(
                             user_id=self.user_id,
@@ -741,6 +777,14 @@ class IngestionService:
             raise AppError(
                 "ACCOUNT_CONTEXT_CHANGED", "Analysis belongs to a previous connection", 409
             )
+        return await self._analyze_loaded_row(row, account)
+
+    async def _analyze_loaded_row(self, row, account, prefetched=None):
+        """Analyse one already-loaded post. ``prefetched`` is an optional
+        {shortcode: ReelNormalized} map from a batch Apify call; when it is
+        given, no per-post Apify call is made. Everything else is identical
+        to the old analyze_post body — including the native_speech fallback
+        when a reel has no transcript."""
         if row.data.get("availability") != "active":
             return {"status": "removed", "post_id": row.id}
         from app.services.understanding import admission
@@ -751,7 +795,12 @@ class IngestionService:
         if row.data.get("analysis_state") == "complete":
             return {"status": "already_analyzed", "post_id": row.id}
         native = row.data["native"]
-        revision = row.data["analysis_revision"]
+        # A row analysed before the revision field existed carries no
+        # revision; stamp the current one so the stored result can be
+        # matched to the pipeline that produced it. Without this, the
+        # migration endpoint can never tell an analysed post from an
+        # unanalysed one and re-queues it on every migration.
+        revision = row.data.get("analysis_revision") or REVISION
         if row.format == "reel":
             match = re.search(
                 r"instagram\.com/(?:reel|p)/([A-Za-z0-9_-]+)", native.get("permalink", "")
@@ -765,12 +814,17 @@ class IngestionService:
             code = match.group(1)
             from app.services.apify import ApifyService
 
-            try:
-                fetched = await ApifyService(
-                    self.db, self.user_id, self.redis, run_id=self.run_id
-                ).get_reel_transcripts([code])
-            except ScrapeError:
-                fetched = []
+            if prefetched is not None:
+                # Batch path: the transcript already came from the single
+                # Apify call in analyze_posts; never pay a second actor run.
+                fetched = [prefetched[code]] if code in prefetched else []
+            else:
+                try:
+                    fetched = await ApifyService(
+                        self.db, self.user_id, self.redis, run_id=self.run_id
+                    ).get_reel_transcripts([code])
+                except ScrapeError:
+                    fetched = []
             reel = next((r for r in fetched if r.shortcode == code), None)
             speech_provenance = {}
             if not reel or not reel.transcript:
@@ -857,6 +911,113 @@ class IngestionService:
                 else "metadata_only",
             }
         return await self.store_analysis(row, result, revision)
+
+    async def analyze_posts(self, post_ids):
+        """Analyse several own posts in one batch job (action ingest_batch).
+
+        First bootstrap paid one full Apify actor run (~21 s) plus one
+        analysis LLM call (~13 s) per post, serially behind the per-user
+        lock — 4 posts cost ~140 s before SUGGEST could even start. The
+        batch makes ONE Apify call for all reel shortcodes, then analyses
+        the posts in parallel with asyncio.gather, each post on its own DB
+        session (one AsyncSession must never be shared across concurrent
+        tasks — same rule as the Daily 3 v2 lanes). The per-post work is
+        the same _analyze_loaded_row the single-post path uses, so a batch
+        post is analysed exactly as it would be on its own.
+        """
+        from app.db.session import Session
+
+        # Ids pass through untouched: single-post jobs carry row.id as-is
+        # and the batch context carries the same values as strings; the
+        # column type differs between Postgres (UUID) and the sqlite test
+        # harness (string), and owned() compares correctly either way only
+        # when the value is not coerced here.
+        ids = list(post_ids)
+        account = await self.account()
+        # Triage on the main session: which posts still need work, and
+        # which reel shortcodes the single Apify call must cover. The
+        # per-post helper re-checks everything in its own session, so
+        # this is only a shortcut for the transcript fetch.
+
+        todo = []
+        codes = []
+        results = []
+        for post_id in ids:
+            row = await owned(self.db, IngestedPost, post_id, self.user_id)
+            if (row.account_id, row.provider_user_id) != (account.id, account.ig_user_id):
+                raise AppError(
+                    "ACCOUNT_CONTEXT_CHANGED", "Analysis belongs to a previous connection", 409
+                )
+            if row.data.get("analysis_state") == "complete":
+                results.append({"post_id": str(post_id), "status": "already_analyzed"})
+                continue
+            todo.append(row)
+            if row.format == "reel":
+                native = row.data.get("native") or {}
+                match = re.search(
+                    r"instagram\.com/(?:reel|p)/([A-Za-z0-9_-]+)",
+                    native.get("permalink", ""),
+                )
+                if match:
+                    codes.append(match.group(1))
+        prefetched = {}
+        if codes:
+            from app.services.apify import ApifyService
+
+            try:
+                fetched = await ApifyService(
+                    self.db, self.user_id, self.redis, run_id=self.run_id
+                ).get_reel_transcripts(codes)
+            except ScrapeError:
+                fetched = []
+            prefetched = {item.shortcode: item for item in fetched}
+
+        async def _one(row):
+            async with Session() as lane_db:
+                service = IngestionService(lane_db, self.user_id, self.redis, self.run_id)
+                lane_row = await owned(lane_db, IngestedPost, row.id, self.user_id)
+                lane_account = await service.account()
+                if (lane_row.account_id, lane_row.provider_user_id) != (
+                    lane_account.id,
+                    lane_account.ig_user_id,
+                ):
+                    raise AppError(
+                        "ACCOUNT_CONTEXT_CHANGED",
+                        "Analysis belongs to a previous connection",
+                        409,
+                    )
+                try:
+                    out = await service._analyze_loaded_row(lane_row, lane_account, prefetched)
+                except Exception as exc:
+                    # One post failing must not fail the batch: discard any
+                    # partial writes from this lane, record the failure the
+                    # way the run_step failure handler does for a
+                    # single-post job, then continue with the others.
+                    code = exc.code if isinstance(exc, AppError) else "STEP_FAILED"
+                    await lane_db.rollback()
+                    lane_row = await owned(lane_db, IngestedPost, row.id, self.user_id)
+                    lane_row.data = {
+                        **lane_row.data,
+                        "analysis_state": "failed",
+                        "analysis_error": code,
+                    }
+                    await lane_db.commit()
+                    return {"post_id": str(row.id), "status": "failed", "error": code}
+                return {**out, "post_id": str(out.get("post_id", row.id))}
+
+        outcomes = await asyncio.gather(*[_one(row) for row in todo]) if todo else []
+        results.extend(outcomes)
+        failed = [entry for entry in outcomes if entry.get("status") == "failed"]
+        if todo and len(failed) == len(outcomes):
+            # Every post that needed work failed: report failure honestly
+            # instead of completing with nothing analysed.
+            raise AppError(
+                "INGEST_BATCH_FAILED", "Every post in the batch failed analysis", 502
+            )
+        return {
+            "status": "partial" if failed else "complete",
+            "posts": results,
+        }
 
     async def analysis_context(self):
         account = await self.account()
@@ -985,6 +1146,7 @@ class IngestionService:
         row.data = {
             **row.data,
             "analysis_state": result["status"],
+            "analysis_revision": revision,
             "caption_analysis_stale": False,
             "analysis_result": result,
             "content_completeness": result.get("modality", result["status"]),

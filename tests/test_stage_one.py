@@ -219,6 +219,20 @@ async def setup(harness, monkeypatch, posts):
     return client, factory, redis, headers, listing
 
 
+def ingest_covered_post_ids(jobs):
+    """Post ids covered by ingest jobs. v6 batches many posts into one
+    ingest_batch job, so the job count no longer equals the post count;
+    what the bootstrap tests pin is that every admitted post got a job."""
+    covered = set()
+    for job in jobs:
+        ids = job.context.get("ingested_post_ids")
+        if ids:
+            covered.update(str(value) for value in ids)
+        elif job.context.get("ingested_post_id") is not None:
+            covered.add(str(job.context["ingested_post_id"]))
+    return covered
+
+
 async def test_bootstrap_last50_separate90_baseline_and_durable_dispatch(harness, monkeypatch):
     client, factory, redis, headers, listing = await setup(
         harness, monkeypatch, [media(i, days=i + 1) for i in range(95)]
@@ -235,14 +249,18 @@ async def test_bootstrap_last50_separate90_baseline_and_durable_dispatch(harness
             result["data"]["pre_connection_baseline"]["metric_age_basis"]
             == "current_lifetime_counters_not_d7"
         )
-        assert len((await db.scalars(select(AuditRun))).all()) == 50
+        assert len(
+            ingest_covered_post_ids((await db.scalars(select(AuditRun))).all())
+        ) == 50
         fixed = result["data"]["pre_connection_baseline"]
         cached = await IngestionService(db, user.id, redis).synchronize()
         assert cached["data"]["cached"] is True
         assert listing.await_count == 1
         again = await IngestionService(db, user.id, redis).synchronize(force=True)
         assert again["data"]["pre_connection_baseline"] == fixed
-        assert len((await db.scalars(select(AuditRun))).all()) == 50
+        assert len(
+            ingest_covered_post_ids((await db.scalars(select(AuditRun))).all())
+        ) == 50
     assert (await client.get("/api/v1/instagram/baselines", headers=headers)).status_code == 200
     assert len((await client.get("/api/v1/platforms", headers=headers)).json()["items"]) == 6
 

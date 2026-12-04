@@ -18,7 +18,7 @@ from app.db.session import Session
 from app.models.entities import AuditRun, InstagramAccount, LLMCall, ScrapeCache, now
 from app.services.instagram import InstagramService
 from app.services.pipeline import Pipeline
-from app.services.queue import KIND_STEPS, recover_jobs, safe_dispatch
+from app.services.queue import KIND_STEPS, lock_key_for, recover_jobs, safe_dispatch
 
 
 async def wake_next_job(redis, user_id, finished_run_id):
@@ -163,7 +163,13 @@ async def run_step(ctx, run_id, step):
         # work at the same time (previously they could, at the cost of
         # duplicate packs). daily() reads today's DailySet before
         # generating, so a duplicate pack is no longer possible either.
-        lock = redis.lock(f"worker:user:{run.user_id}", timeout=1600, blocking_timeout=1)
+        # Exception: suggest runs use their own lock key (see
+        # lock_key_for). Pipeline.suggest() reads only the questionnaire
+        # and calls OpenAI web search — it never touches analysed posts
+        # or account state — so waiting behind the ingest queue only
+        # delayed the autosuggestion screen (Dec 4: ~2m51s for a 9 s
+        # job) without protecting anything.
+        lock = redis.lock(lock_key_for(run.kind, run.user_id), timeout=1600, blocking_timeout=1)
         claim_released = False
         if not await lock.acquire():
             # Always-on warning, not debug-gated: the Dec 4 logs only

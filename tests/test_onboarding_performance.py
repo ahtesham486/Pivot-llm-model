@@ -10,7 +10,7 @@ from app.services.pipeline import Pipeline
 from app.services.sources import SourceService
 from app.workers.jobs import run_step, wake_next_job
 from tests.conftest import register
-from tests.test_stage_one import media, setup
+from tests.test_stage_one import ingest_covered_post_ids, media, setup
 
 
 async def test_bootstrap_initial50_then_reuses_analysis_and_discovers_new_posts(harness, monkeypatch):
@@ -31,7 +31,9 @@ async def test_bootstrap_initial50_then_reuses_analysis_and_discovers_new_posts(
         assert cached["data"]["cached"] is True
         assert listing.await_count == 1
         assert post.data["analysis_state"] == "complete"
-        assert len((await db.scalars(select(AuditRun))).all()) == 50
+        assert len(
+            ingest_covered_post_ids((await db.scalars(select(AuditRun))).all())
+        ) == 50
 
         state = await db.scalar(select(AccountSync))
         state.data = {**state.data, "last_sync": (now() - timedelta(days=2)).isoformat()}
