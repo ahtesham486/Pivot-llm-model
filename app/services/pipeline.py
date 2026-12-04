@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime, timedelta, timezone
 
 import structlog
@@ -31,6 +32,40 @@ from app.services.instagram import InstagramService
 from app.services.leaders import select_leader_handles, selected_leaders
 from app.services.llm import LLMClient
 from app.services.metrics import metrics, profile_metrics
+
+
+# One public-reel existence check may take this long per handle. A single
+# metadata-only reel fetch (limit=1, no transcript) took ~10-30 s live, so
+# 60 s bounds a stalled actor run: one slow handle never stalls suggest.
+SUGGEST_REEL_CHECK_TIMEOUT_SECONDS = 60
+
+
+async def filter_handles_with_public_reels(check, handles, *, timeout_seconds=60):
+    """Split handles into (kept, dropped, unverified) by public-reel check.
+
+    check(handle) returns the handle's public reels (empty list = none).
+    Checks run in parallel and are individually bounded. A check that
+    raises or times out leaves the handle unverified — kept, not dropped,
+    because an Apify outage must not empty suggest; only a clean
+    zero-reel result drops a handle. Nothing is invented: a kept handle
+    proved it has at least one public reel.
+    """
+    results = await asyncio.gather(
+        *(
+            asyncio.wait_for(check(handle), timeout=timeout_seconds)
+            for handle in handles
+        ),
+        return_exceptions=True,
+    )
+    kept, dropped, unverified = [], [], []
+    for handle, outcome in zip(handles, results):
+        if isinstance(outcome, BaseException):
+            unverified.append(handle)
+        elif outcome:
+            kept.append(handle)
+        else:
+            dropped.append(handle)
+    return kept, dropped, unverified
 
 
 class Pipeline:
@@ -814,6 +849,20 @@ class Pipeline:
                 self.db.info["request_idempotency_key"] = previous_key
         return {**result, "analysis_job_id": analysis.id}, []
 
+    async def _reel_check(self, handle):
+        # One ApifyService per handle on its own DB session: the job's
+        # AsyncSession must never be shared across concurrent tasks (same
+        # rule as the Daily 3 v2 lanes and the v6 batch ingest). Metadata
+        # only — limit=1, no transcript, so this is the cheapest reliable
+        # existence check for >=1 public reel.
+        from app.db.session import Session
+
+        async with Session() as check_db:
+            scraper = ApifyService(
+                check_db, self.run.user_id, self.redis, run_id=self.run.id
+            )
+            return await scraper.get_recent_reels(handle, 1, with_transcripts=False)
+
     async def suggest(self):
         from app.schemas.audit import InfluencerSuggestions
         from app.services.influencer_discovery import (
@@ -825,8 +874,15 @@ class Pipeline:
         questionnaire, _ = await self.questionnaire()
         if not questionnaire:
             raise AppError("PREREQUISITES_MISSING", "Complete the questionnaire first", 422)
-        # Discovery uses only OpenAI web search. No catalogue, session search,
-        # Instagram HTTP requests or Apify profile verification on this endpoint.
+        # Discovery starts from OpenAI web search. No catalogue, session
+        # search or Instagram HTTP requests on this endpoint — but every
+        # candidate handle is verified below with one metadata-only Apify
+        # reel fetch (limit=1, no transcript, no profile fetch), so only
+        # influencers with public reels are ever shown. Live, Dec 4 2026:
+        # daveramsey was suggested, selected, and then failed bootstrap
+        # with SCRAPE_ERROR "No public reels were returned for this
+        # account", and the leader card was built from synthetic
+        # placeholder evidence instead.
         warnings: list[str] = []
         try:
             search = await self.llm.web_search(
@@ -850,6 +906,7 @@ class Pipeline:
         )
         # Keep existing candidate keys. Null means the search did not verify live
         # profile statistics/privacy; do not claim a profile scrape took place.
+        # The reel check below is the only live verification on this endpoint.
         candidates = [
             {
                 "username": handle, "name": handle, "biography": "",
@@ -871,6 +928,38 @@ class Pipeline:
                     ],
                 },
             }, warnings + ["LEADER_DISCOVERY_UNAVAILABLE"]
+        # Verify public reels BEFORE ranking, in parallel and bounded, so
+        # the ranker never spends tokens on a handle whose content cannot
+        # be scraped. A handle is dropped only on a clean zero-reel
+        # result; a failed or timed-out check keeps it (unverified) so an
+        # Apify outage does not empty suggest.
+        kept, dropped, unverified = await filter_handles_with_public_reels(
+            self._reel_check,
+            [row["username"] for row in candidates],
+            timeout_seconds=SUGGEST_REEL_CHECK_TIMEOUT_SECONDS,
+        )
+        structlog.get_logger().info(
+            "suggest_reel_check", run_id=self.run.id,
+            kept=len(kept), dropped=len(dropped), unverified=len(unverified),
+            dropped_usernames=dropped, unverified_usernames=unverified,
+        )
+        if dropped and not kept and not unverified:
+            return {
+                "candidates": [],
+                "analysis": {
+                    "suggestions": [],
+                    "limitations": [
+                        "No suggested influencer has public reels — try again. "
+                        f"Checked {len(dropped)} handle(s) and every one returned "
+                        "zero public reels: " + ", ".join(f"@{h}" for h in dropped) + "."
+                    ],
+                },
+            }, warnings + ["LEADER_NO_PUBLIC_REELS"]
+        if dropped:
+            allowed = {h.lower() for h in kept + unverified}
+            candidates = [
+                row for row in candidates if row["username"].lower() in allowed
+            ]
         # Rank only from the search discovery pool — never invent usernames.
         selected = await self.llm.generate(
             "suggest",

@@ -6,7 +6,12 @@ from app.services.influencer_discovery import (
 )
 
 
-async def test_suggest_is_openai_search_only_and_retains_result_contract():
+async def test_suggest_verifies_public_reels_and_retains_result_contract(monkeypatch):
+    # v7: suggest still starts from OpenAI web search, but every candidate
+    # handle is verified with one metadata-only Apify reel fetch (limit=1,
+    # no transcript, no profile fetch) before ranking — live, Dec 4 2026,
+    # daveramsey was suggested, selected, and then failed bootstrap with
+    # SCRAPE_ERROR "No public reels were returned for this account".
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -14,8 +19,9 @@ async def test_suggest_is_openai_search_only_and_retains_result_contract():
     from app.services.pipeline import Pipeline
 
     pipeline = object.__new__(Pipeline)
-    pipeline.run = SimpleNamespace(id="suggest-test")
+    pipeline.run = SimpleNamespace(id="suggest-test", user_id="synthetic-user")
     pipeline.db = AsyncMock()
+    pipeline.redis = AsyncMock()
     pipeline.scraper = AsyncMock()
     pipeline.questionnaire = AsyncMock(return_value=({"niche": "fitness"}, []))
     pipeline.llm = AsyncMock()
@@ -25,6 +31,14 @@ async def test_suggest_is_openai_search_only_and_retains_result_contract():
     pipeline.llm.generate.return_value = InfluencerSuggestions(suggestions=[
         {"username": "secondcoach", "name": "Coach", "reason": "Fitness content", "relevance": 90},
     ])
+    reel_check = AsyncMock(return_value=[{"shortcode": "abc123"}])
+    monkeypatch.setattr(
+        "app.services.pipeline.ApifyService.get_recent_reels", reel_check
+    )
+    profile_fetch = AsyncMock(side_effect=AssertionError("Suggestion must not fetch profiles"))
+    monkeypatch.setattr(
+        "app.services.pipeline.ApifyService.get_profile", profile_fetch
+    )
     result, warnings = await pipeline.suggest()
     assert warnings == []
     assert result["candidates"][0]["username"] == "secondcoach"
@@ -33,6 +47,10 @@ async def test_suggest_is_openai_search_only_and_retains_result_contract():
     assert result["analysis"]["suggestions"][0]["username"] == "secondcoach"
     assert not pipeline.scraper.mock_calls
     assert not pipeline.db.mock_calls
+    # One metadata-only reel check per candidate handle (secondcoach cited
+    # first, then firstcoach from the search text).
+    assert reel_check.await_count == 2
+    profile_fetch.assert_not_awaited()
     pipeline.llm.web_search.assert_awaited_once()
 
 
@@ -85,6 +103,12 @@ async def test_suggest_api_worker_and_polling_keep_async_contract(harness, monke
     profile_fetch = AsyncMock(side_effect=AssertionError("Suggestion must not scrape profiles"))
     monkeypatch.setattr("app.services.pipeline.ApifyService.search", scrape_search)
     monkeypatch.setattr("app.services.pipeline.ApifyService.get_profile", profile_fetch)
+    # v7: one metadata-only reel check per candidate handle (limit=1, no
+    # transcript) — the handle must prove it has public reels.
+    reel_check = AsyncMock(return_value=[{"shortcode": "abc123"}])
+    monkeypatch.setattr(
+        "app.services.pipeline.ApifyService.get_recent_reels", reel_check
+    )
     response = await client.post("/api/v1/influencers/suggest", headers=headers)
     assert response.status_code == 202, response.text
     assert set(response.json()) == {"job_id", "status"}

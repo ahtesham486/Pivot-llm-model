@@ -938,6 +938,7 @@ class IngestionService:
         # which reel shortcodes the single Apify call must cover. The
         # per-post helper re-checks everything in its own session, so
         # this is only a shortcut for the transcript fetch.
+        from app.services.understanding import admission
 
         todo = []
         codes = []

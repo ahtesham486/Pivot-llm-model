@@ -282,6 +282,81 @@ def ground_engine_idea_hashtags(parsed):
     return rebuilt
 
 
+# Beat roles the model sometimes uses instead of the four required ones.
+# Only these known synonyms are ever renamed, and only when the target
+# role is missing from the script. No beat and no beat text is invented.
+SCRIPT_ROLE_SYNONYMS = {
+    "outro": "cta",
+    "ending": "cta",
+    "close": "cta",
+    "intro": "hook",
+    "opening": "hook",
+    "main": "body",
+    "content": "body",
+    "story": "body",
+    "takeaway": "payoff",
+    "result": "payoff",
+    "lesson": "payoff",
+}
+
+REQUIRED_SCRIPT_ROLES = {"hook", "body", "payoff", "cta"}
+
+
+def ground_engine_idea_script_roles(parsed):
+    """Rename known synonym beat roles to the four roles the validator
+    requires, instead of failing the whole call.
+
+    Live failure, Dec 4 2026, job de62df31 (DB llm_calls, both failed
+    engine_idea rows identical): path [], type "value_error", "Value
+    error, Script requires hook, body, payoff and CTA".
+    ContentPiece.script_timing requires {"hook", "body", "payoff",
+    "cta"} to be a subset of the script's roles, and the engine_idea
+    prompt does name them — but the model still dropped a role on the
+    biggest-prompt lane, and the repair call failed the same way. The
+    schema validator itself is NOT changed. This only renames a beat
+    whose role is a known synonym of a missing required role (outro ->
+    cta, intro -> hook, main -> body, takeaway -> payoff); timings and
+    beat text are untouched, and no beat is invented. If a role is still
+    missing after renaming, it returns None so validation fails honestly
+    and the existing repair + fallback path handles it.
+    Returns a list of (old_role, new_role) renames when the script is
+    complete after renaming, or None when no rename is needed or no
+    rename can complete the script.
+    """
+    content = parsed.get("content") if isinstance(parsed, dict) else None
+    if not isinstance(content, dict):
+        return None
+    script = content.get("script")
+    if not isinstance(script, list):
+        return None
+    roles = {
+        beat.get("role")
+        for beat in script
+        if isinstance(beat, dict) and isinstance(beat.get("role"), str)
+    }
+    if REQUIRED_SCRIPT_ROLES.issubset(roles):
+        return None
+    # Plan the renames on a copied role set first: the parsed output is
+    # only touched when the renames actually complete the script. A
+    # partial rename would leave the next validation failure naming a
+    # role the output no longer has, which would mislead the repair call.
+    planned = []
+    planned_roles = set(roles)
+    for beat in script:
+        if not isinstance(beat, dict):
+            continue
+        role = beat.get("role")
+        target = SCRIPT_ROLE_SYNONYMS.get(role) if isinstance(role, str) else None
+        if target is not None and target not in planned_roles:
+            planned.append((beat, role, target))
+            planned_roles.add(target)
+    if not planned or not REQUIRED_SCRIPT_ROLES.issubset(planned_roles):
+        return None
+    for beat, _old_role, target in planned:
+        beat["role"] = target
+    return [(old_role, target) for _beat, old_role, target in planned]
+
+
 def extract_json_object(content: str) -> str:
     """Pull a JSON object out of raw model text (fences, prose wrappers)."""
     text = (content or "").strip()
@@ -901,6 +976,16 @@ class LLMClient:
                                     "hashtags": grounded_hashtags,
                                 },
                             }
+                        grounded_roles = ground_engine_idea_script_roles(parsed)
+                        if grounded_roles is not None:
+                            structlog.get_logger().info(
+                                "engine_idea_script_roles_grounded",
+                                task=task,
+                                model=model,
+                                renames=[
+                                    f"{old} -> {new}" for old, new in grounded_roles
+                                ],
+                            )
                     output = schema.model_validate(parsed, context={"source": data})
                     finite_json(output.model_dump(mode="json"))
                     limitations = getattr(output, "limitations", None)

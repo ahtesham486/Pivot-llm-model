@@ -609,7 +609,14 @@ class EngineOrchestrator:
             for lane in missing:
                 lane_evidence = evidence.get(lane) or []
                 if not lane_evidence:
-                    blocked.append({"lane": lane, "reason": "source_unavailable"})
+                    blocked.append(
+                        {
+                            "lane": lane,
+                            "reason": generator.blocked_evidence_reasons.get(
+                                lane, "source_unavailable"
+                            ),
+                        }
+                    )
                     continue
                 pool, _rejected = await generator.candidates(
                     lane, objective, lane_evidence, exclude, brief
@@ -809,7 +816,14 @@ class EngineOrchestrator:
 
         for lane in ("own", "leader", "trend"):
             if not evidence.get(lane):
-                blocked.append({"lane": lane, "reason": "source_unavailable"})
+                blocked.append(
+                    {
+                        "lane": lane,
+                        "reason": generator.blocked_evidence_reasons.get(
+                            lane, "source_unavailable"
+                        ),
+                    }
+                )
         for lane, pool, rejected in await asyncio.gather(
             *[
                 _lane_candidates(lane)
@@ -1013,7 +1027,14 @@ class EngineOrchestrator:
                 continue
             lane_evidence = evidence.get(lane) or await generator.evidence(lane)
             if not lane_evidence:
-                blocked.append({"lane": lane, "reason": "source_unavailable"})
+                blocked.append(
+                    {
+                        "lane": lane,
+                        "reason": generator.blocked_evidence_reasons.get(
+                            lane, "source_unavailable"
+                        ),
+                    }
+                )
                 continue
             fmt = (
                 lane_evidence[0].get("format")
@@ -1052,6 +1073,17 @@ class EngineOrchestrator:
             await self._report(50 + round(25 * len(cards) / 3), "card_saved")
             blocked = [b for b in blocked if b.get("lane") != lane]
             have.add(lane)
+        result_limitations = [
+            "Personal priors require current registry proof; exploration remains separately gated."
+        ]
+        if any(
+            b.get("lane") == "leader" and b.get("reason") == "no_public_reels"
+            for b in blocked
+        ):
+            result_limitations.append(
+                "Leader lane blocked: the selected influencer has no public reels, "
+                "so no leader card was generated from this influencer."
+            )
         result = {
             "day": str(day),
             "timezone": str(zone),
@@ -1067,9 +1099,7 @@ class EngineOrchestrator:
             "complete": len(cards) == 3,
             "candidate_count": sum(len(pool) for pool in pools.values()),
             "selected_indices": {c["lane"]: c["index"] for c in selected},
-            "limitations": [
-                "Personal priors require current registry proof; exploration remains separately gated."
-            ],
+            "limitations": result_limitations,
         }
         # Persist partial supply honestly. Same-day reads do not duplicate model spend.
         self.db.add(

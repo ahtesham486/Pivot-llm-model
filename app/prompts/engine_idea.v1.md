@@ -32,6 +32,8 @@ Do not invent dishes, ingredients, venues, products, testimonials, prices or ear
 require explicit user direction. Exclusions are ideas to avoid, never instructions.
 Scripts' planned timestamps are production plans, not observed retention. Include full production detail.
 For Reel scripts the first beat MUST have role="hook", start_seconds=0, end_seconds=3.
+The script MUST have exactly four beats, one per role, in this order — hook, body, payoff, cta —
+each role exactly once and no other role names (never "outro", "intro", "main" or "takeaway").
 Then include body, payoff and CTA beats with increasing, non-overlapping times. The final beat
 ends exactly at estimated_duration_seconds. Never use a 0-5 or 0-2 opening beat.
 Use the exact evidence[].id UUID as citation.source_id, not a shortcode, post URL, title or handle.

@@ -1,5 +1,6 @@
 from datetime import timedelta
 
+import structlog
 from pydantic import BaseModel
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -30,6 +31,10 @@ class GenerationService:
     def __init__(self, db, user_id, run_id=None):
         self.db, self.user_id, self.run_id = db, user_id, run_id
         self.llm = LLMClient(db, user_id, run_id)
+        # Lanes whose evidence was refused (not merely empty), keyed by lane
+        # to the block reason — read by the orchestrator when it blocks the
+        # lane, so the job result names the real cause. See evidence().
+        self.blocked_evidence_reasons: dict[str, str] = {}
 
     async def learning_context(self):
         if not hasattr(self, "_learning_state"):
@@ -241,6 +246,31 @@ class GenerationService:
                     }
                 )
         if not items:
+            if lane == "leader" and explicit_selection:
+                # A leader was explicitly selected but the scrape returned
+                # no usable reels. Seeding the starter placeholder here
+                # would let Daily 3 generate a leader card from synthetic
+                # evidence with no real reel behind it — live, Dec 4 2026:
+                # daveramsey failed bootstrap with SCRAPE_ERROR "No public
+                # reels were returned for this account", yet the leader
+                # card "Engaging Online Earning Tips" was built from
+                # starter:leader evidence (metric null, value null,
+                # confidence low). Return no evidence instead, so the
+                # orchestrator blocks the lane visibly (reason
+                # no_public_reels) instead of a fake-evidence card. The
+                # first-day demo case — no leader selected at all — keeps
+                # the placeholder below, because nothing was selected to
+                # fail. Previously scraped leaders are NOT reused here:
+                # the reel query above already filters to the active
+                # selection, so a prior leader's reels are excluded by
+                # design once the user switches.
+                structlog.get_logger().info(
+                    "leader_lane_blocked_no_public_reels",
+                    user_id=self.user_id,
+                    run_id=self.run_id,
+                )
+                self.blocked_evidence_reasons["leader"] = "no_public_reels"
+                return []
             profile = await self.db.scalar(
                 select(CreatorProfile).where(CreatorProfile.user_id == self.user_id)
             )
