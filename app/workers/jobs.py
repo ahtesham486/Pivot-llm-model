@@ -102,19 +102,22 @@ async def _run_pipeline_with_progress(db, redis, run, step):
 
     The ENGINE step reports real sub-steps (evidence 25, candidates 50,
     each card 58/67/75) via on_progress. For steps with no stage hooks,
-    a watcher advances 25 -> 40 -> 55 -> 70 every 30 s with stage
+    a watcher advances 25 -> 40 -> 55 -> 70 every 10 s with stage
     "working" so the poller never sits at 10 for minutes; it stops the
-    moment a real stage is reported. The watcher is cancelled when the
-    pipeline finishes, and the pipeline task is cancelled (and awaited)
-    if the outer wait_for times out — it must not keep running LLM
-    calls after the worker has moved on.
+    moment a real stage is reported. The 10 s interval is deliberate:
+    recover_jobs re-dispatches rows whose updated_at is 30 s old, so a
+    30 s watcher could not prove the step alive in time (Dec 4 Daily 3
+    job 475dd9b1). The watcher is cancelled when the pipeline finishes,
+    and the pipeline task is cancelled (and awaited) if the outer
+    wait_for times out — it must not keep running LLM calls after the
+    worker has moved on.
     """
     pipeline = Pipeline(db, redis, run, on_progress=_progress_reporter(run.id, step))
 
     async def _watch():
         pct = 10
         while not task.done():
-            await asyncio.sleep(30)
+            await asyncio.sleep(10)
             if task.done():
                 break
             pct = min(70, pct + 15)
@@ -147,21 +150,20 @@ async def run_step(ctx, run_id, step):
         if not run or run.status in {"cancelled", "completed", "failed"}:
             return
         user_id = run.user_id
-        # Short claim lock only. The old code held worker:user:{id} for the
-        # whole step (TTL 1600 s) including up to 1500 s of Apify/LLM work,
-        # so a second job for the same user returned immediately with
-        # user_lock_busy (Dec 4 job f46bd048) and only got retried by the
-        # 30 s recover_jobs cron. Claiming a step is a fast DB write, so a
-        # 30 s TTL is ample; the lock is released as soon as the step is
-        # claimed and committed below. The long work then runs unlocked;
-        # the final result write re-reads the row with_for_update, which
-        # is what serialises concurrent writers for this run.
-        # Trade-off, stated honestly: two same-user jobs can now run their
-        # LLM work at the same time (previously serialised). daily() reads
-        # today's DailySet before generating, so a duplicate pack is the
-        # worst case, and memory merges are upserts; the old behaviour
-        # blocked the second job for the whole step instead.
-        lock = redis.lock(f"worker:user:{run.user_id}", timeout=30, blocking_timeout=1)
+        # Whole-step lock (single-flight). The lock is held for the entire
+        # step (TTL 1600 s, the arq job_timeout) and released only in the
+        # finally below. The v1 code released it after the 30 s claim, so
+        # a second run_step for the same step could claim it while the
+        # first was still in LLM calls, reset progress to 10, and collide
+        # on the same DB row — Dec 4 Daily 3 job 475dd9b1, attempts 2 and
+        # 3 deadlocked on INSERT INTO engine_events. A duplicate now gets
+        # job_lock_busy and returns; recover_jobs only re-dispatches
+        # queued rows, so it is retried after this step finishes.
+        # Trade-off, stated honestly: two same-user jobs cannot run LLM
+        # work at the same time (previously they could, at the cost of
+        # duplicate packs). daily() reads today's DailySet before
+        # generating, so a duplicate pack is no longer possible either.
+        lock = redis.lock(f"worker:user:{run.user_id}", timeout=1600, blocking_timeout=1)
         claim_released = False
         if not await lock.acquire():
             # Always-on warning, not debug-gated: the Dec 4 logs only
@@ -241,12 +243,9 @@ async def run_step(ctx, run_id, step):
                 "job_step_started", run_id=run_id, kind=run.kind, step=step,
                 attempt=state["attempts"], progress=10, stage="claimed",
             )
-            # Release the claim lock BEFORE the long work (see above).
-            try:
-                await lock.release()
-                claim_released = True
-            except Exception:
-                pass
+            # The per-user lock is NOT released here: it is the
+            # single-flight guard for the whole step (see above) and is
+            # released only in the finally below.
             try:
                 if debug_enabled() and initial_job(run):
                     debug_emit("job_debug_started", job_id=run_id, kind=run.kind, step=step,
@@ -286,7 +285,20 @@ async def run_step(ctx, run_id, step):
                     return
                 run.context = {**run.context, step: result, "result": result}
                 run.warnings = list(dict.fromkeys([*run.warnings, *warnings]))
-                run.steps = {**run.steps, step: {**state, "status": "completed", "progress": 100, "stage": "done"}}
+                # Build the completed state from scratch, keeping only
+                # attempts: a stale "error"/"error_details" from a
+                # previous failed attempt must not survive onto a
+                # completed record (job 90b89de7 completed with a stale
+                # error LLM_INVALID_OUTPUT still on the record).
+                run.steps = {
+                    **run.steps,
+                    step: {
+                        "status": "completed",
+                        "progress": 100,
+                        "stage": "done",
+                        "attempts": state["attempts"],
+                    },
+                }
                 run.status = (
                     "completed"
                     if all(v["status"] == "completed" for v in run.steps.values())
@@ -394,14 +406,12 @@ async def run_step(ctx, run_id, step):
                         _defer_by=timedelta(seconds=10 * state["attempts"]),
                     )
         finally:
-            # The claim lock was usually already released before the long
-            # work; only release here if an early return happened before
-            # that point. wake_next_job runs in both cases: the next queued
-            # job can start as soon as this step finishes. (Old code woke
-            # only when lock.release() succeeded; with a 30 s claim TTL
-            # the release here is for the short claim only, and a woken job
-            # that still finds the lock busy just returns and is retried
-            # by recover_jobs, now with an always-on job_lock_busy log.)
+            # The per-user lock is held for the whole step and released
+            # here, after the step finished or failed; wake_next_job runs
+            # after the release so the next queued job can claim it. A
+            # woken job that still finds the lock busy just returns with
+            # job_lock_busy and is retried by recover_jobs, which only
+            # re-dispatches queued rows.
             if not claim_released:
                 try:
                     await lock.release()

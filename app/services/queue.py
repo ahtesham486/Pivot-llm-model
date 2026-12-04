@@ -192,11 +192,22 @@ async def safe_dispatch(redis, run):
 async def dispatch(redis, run):
     for step in KIND_STEPS[run.kind]:
         state = run.steps.get(step, {})
-        if state.get("status") != "completed":
-            attempt = state.get("attempts", 0)
-            return await redis.enqueue_job(
-                "run_step", run.id, step, _job_id=f"{run.id}:{step}:{attempt}"
-            )
+        if state.get("status") == "completed":
+            continue
+        # Single-flight: a step already running has a live worker holding
+        # the per-user lock (see run_step). Re-dispatching it would claim
+        # the same step a second time, reset its progress to 10, and let
+        # two attempts collide on the same DB row — Dec 4 Daily 3 job
+        # 475dd9b1: recover_jobs re-dispatched a running ENGINE step after
+        # 30 s of no updated_at, attempts 2 and 3 then deadlocked on
+        # INSERT INTO engine_events. Only queued/pending steps dispatch.
+        if run.status == "running" and state.get("status") == "running":
+            return None
+        attempt = state.get("attempts", 0)
+        return await redis.enqueue_job(
+            "run_step", run.id, step, _job_id=f"{run.id}:{step}:{attempt}"
+        )
+    return None
 
 
 async def recover_jobs(ctx):
@@ -287,7 +298,15 @@ async def recover_jobs(ctx):
                 await db.scalars(
                     select(AuditRun)
                     .where(
-                        AuditRun.status.in_(["queued", "running"]),
+                        # Queued rows only. A running row whose updated_at
+                        # is stale is NOT re-dispatched here: an ENGINE step
+                        # doing LLM calls writes nothing for 30+ s at a time
+                        # (one candidates call is ~11 s, repair + fallback
+                        # ~30 s), and re-dispatching it created the Dec 4
+                        # duplicate-attempt deadlock on job 475dd9b1. A
+                        # genuinely stuck running job is handled by the
+                        # 12-minute stuck logic above, not by this loop.
+                        AuditRun.status == "queued",
                         AuditRun.updated_at < cutoff,
                         AuditRun.id > cursor,
                     )

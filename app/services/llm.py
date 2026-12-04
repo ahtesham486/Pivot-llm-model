@@ -119,37 +119,55 @@ def _tail(text: str, chars: int = 300) -> str:
     return text[-chars:] if len(text) > chars else text
 
 
-def _identity_grounding_failures(parsed: dict, data: dict) -> list[dict]:
-    """Return per-observation grounding failures for actionable diagnostics."""
-    sources = {row.get("id"): row for row in data.get("sources", []) if row.get("id")}
-    failures = []
-    for index, item in enumerate(parsed.get("observations") or []):
-        if not isinstance(item, dict):
+def ground_identity_observations(parsed, data):
+    """Drop creator_identity observations that cannot pass the grounded
+    validator, instead of failing the whole call on them.
+
+    Live failure, Dec 4 2026, job 90b89de7 (DB llm_calls): 3x
+    "Identity observations need an exact owned source quote" and 1x
+    "Visual identity requires actual image observations". The model
+    paraphrases/translates the Hindi transcript quote instead of copying
+    it word-for-word, and creates visual_identity from a transcript
+    source when no image_observations source exists (video reel, not
+    static/carousel). The schema validator itself is NOT changed --
+    IdentityInference.model_validate still raises for an ungrounded
+    observation (see test_identity_inference_rejects_unowned_quotes...).
+    This only cleans the model's raw output before that validation, so
+    a bad observation is dropped and the grounded ones are kept. Dropping
+    is grounding, not weakening: nothing invented is kept.
+    Returns (kept_observations, dropped_list).
+    """
+    sources = {
+        row["id"]: row
+        for row in (data or {}).get("sources", [])
+        if isinstance(row, dict) and row.get("id")
+    }
+    kept, dropped = [], []
+    for index, obs in enumerate(parsed.get("observations") or []):
+        if not isinstance(obs, dict):
+            kept.append(obs)
             continue
-        source_id = item.get("source_id")
-        quote = item.get("quote")
-        row = sources.get(source_id)
-        reason = None
-        if not row:
-            reason = "source_id is not an owned source"
-        elif not isinstance(quote, str) or quote not in str(row.get("text") or ""):
-            reason = "quote is not an exact substring of the owned source text"
-        elif item.get("kind") == "visual_identity" and (
-            row.get("modality") != "image_observations"
-            or not str(source_id).endswith(":visual")
-        ):
-            reason = "visual_identity requires an image_observations source ending in :visual"
-        if reason:
-            failures.append(
-                {
-                    "path": ["observations", index],
-                    "type": "grounding_error",
-                    "message": reason,
-                    "source_id": source_id,
-                    "quote": str(quote or "")[:300],
-                }
-            )
-    return failures
+        source = sources.get(obs.get("source_id"))
+        quote = obs.get("quote")
+        if not source:
+            reason = "unknown source_id"
+        elif not isinstance(quote, str) or quote not in (source.get("text") or ""):
+            reason = "quote is not an exact substring of its source text"
+        elif obs.get("kind") == "visual_identity" and source.get("modality") != "image_observations":
+            reason = "visual_identity requires an image_observations source"
+        else:
+            kept.append(obs)
+            continue
+        dropped.append(
+            {
+                "index": index,
+                "kind": obs.get("kind"),
+                "source_id": obs.get("source_id"),
+                "quote": (quote[:80] if isinstance(quote, str) else quote),
+                "reason": reason,
+            }
+        )
+    return kept, dropped
 
 
 def extract_json_object(content: str) -> str:
@@ -187,22 +205,25 @@ class LLMClient:
         self.transport_attempts = 0
 
     def _models_for(self, task: str) -> list[str]:
-        primary = (
-            self.settings.model_audit
-            if task
-            in {
-                "audit",
-                "regenerate",
-                "recommendations",
-                "engine_idea",
-                "refine_original",
-                "brand_pitch",
-                "story_support",
-            }
-            else self.settings.model_memory
-            if task == "memory"
-            else self.settings.model_analysis
-        )
+        # engine_candidates is a shortlist, not the final script: Daily 3
+        # runs it 3x per pack, so it uses the faster/cheaper model_memory
+        # (gpt-4o-mini) while engine_idea stays on model_audit (gpt-4.1-mini).
+        if task == "engine_candidates":
+            primary = self.settings.model_memory
+        elif task in {
+            "audit",
+            "regenerate",
+            "recommendations",
+            "engine_idea",
+            "refine_original",
+            "brand_pitch",
+            "story_support",
+        }:
+            primary = self.settings.model_audit
+        elif task == "memory":
+            primary = self.settings.model_memory
+        else:
+            primary = self.settings.model_analysis
         models = [primary]
         for name in self.settings.llm_fallback_list:
             if name not in models:
@@ -687,7 +708,7 @@ class LLMClient:
                     )
                     raise
                 raw = ""
-                parsed = None
+                dropped_identity_observations: list[dict] = []
                 try:
                     message = response["choices"][0]["message"]
                     if not isinstance(message, dict):
@@ -701,6 +722,27 @@ class LLMClient:
                         from app.services.analysis_validation import bind_analysis_fields
 
                         parsed = bind_analysis_fields(parsed, data)
+                    if schema.__name__ == "IdentityInference" and isinstance(parsed, dict):
+                        kept, dropped_identity_observations = ground_identity_observations(
+                            parsed, data
+                        )
+                        if dropped_identity_observations:
+                            structlog.get_logger().info(
+                                "identity_observations_dropped",
+                                task=task,
+                                model=model,
+                                dropped=dropped_identity_observations,
+                                kept=len(kept),
+                            )
+                            parsed = {**parsed, "observations": kept}
+                            limits = parsed.get("limitations")
+                            if isinstance(limits, list) and len(limits) < 15:
+                                note = (
+                                    f"Dropped {len(dropped_identity_observations)} "
+                                    "ungrounded identity observation(s); only exact source quotes are used."
+                                )
+                                if note not in limits:
+                                    limits.append(note)
                     output = schema.model_validate(parsed, context={"source": data})
                     finite_json(output.model_dump(mode="json"))
                     limitations = getattr(output, "limitations", None)
@@ -738,13 +780,6 @@ class LLMClient:
                             }
                         ]
                     )
-                    identity_grounding_failures = (
-                        _identity_grounding_failures(parsed, data)
-                        if schema.__name__ == "IdentityInference" and isinstance(parsed, dict)
-                        else []
-                    )
-                    if identity_grounding_failures:
-                        failures = identity_grounding_failures
                     choices = response.get("choices") or []
                     if not isinstance(choices, list):
                         choices = []
@@ -773,33 +808,27 @@ class LLMClient:
                         "validation_failures": failures,
                         "finish_reason": finish_reason,
                     }
+                    # The grounded validator fails at the root (path []),
+                    # so without this the log only ever says "1 failure".
+                    # Name the observations that were dropped before
+                    # validation, so the next failure is diagnosable
+                    # from docker logs alone, no DB query needed.
+                    if dropped_identity_observations:
+                        usage["dropped_identity_observations"] = dropped_identity_observations
                     await self.log(
                         task,
                         model,
                         usage,
                         False,
                         error={
-                            "validation_failures": failures,
+                            "validation_failures": len(failures),
                             "finish_reason": finish_reason,
+                            "dropped_identity_observations": dropped_identity_observations,
                         },
                         finish_reason=finish_reason,
                         content_len=len(raw),
                         content_tail=_tail(raw),
                     )
-                    if (
-                        schema.__name__ == "IdentityInference"
-                        and identity_grounding_failures
-                        and isinstance(parsed, dict)
-                    ):
-                        # Keep structural validation strict, but defer source
-                        # grounding to identity.refresh(), which drops only
-                        # the invalid observations and preserves the job.
-                        output = schema.model_validate(parsed)
-                        structlog.get_logger().warning(
-                            "identity_grounding_deferred",
-                            failures=identity_grounding_failures,
-                        )
-                        return output
                     if repair == 1:
                         last_error = AppError(
                             "LLM_INVALID_OUTPUT",

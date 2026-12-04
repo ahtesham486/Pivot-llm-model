@@ -1,4 +1,7 @@
+import asyncio
 from datetime import timedelta
+from time import monotonic
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -543,6 +546,9 @@ class EngineOrchestrator:
         return {"review_id": row.id, "assessment": row.data, "assigned_version": source.number}
 
     async def daily(self):
+        # Soft 60 s budget for LLM work (see the generate rounds below):
+        # a sequential Daily 3 took 80-110 s even on first-try success.
+        started = monotonic()
         profile = await self.db.scalar(
             select(CreatorProfile).where(CreatorProfile.user_id == self.user_id)
         )
@@ -597,7 +603,7 @@ class EngineOrchestrator:
                 if not lane_evidence:
                     blocked.append({"lane": lane, "reason": "source_unavailable"})
                     continue
-                pool = await generator.candidates(
+                pool, _rejected = await generator.candidates(
                     lane, objective, lane_evidence, exclude, brief
                 )
                 if not pool:
@@ -769,11 +775,41 @@ class EngineOrchestrator:
         exclude = [r["data"] for r in recent]
         cards, blocked = [], []
         pools = {}
+        # Lanes run in parallel: 3 sequential candidates calls (~11 s each)
+        # were a third of the 80-110 s Daily 3 floor. Each lane gets its own
+        # DB session — one AsyncSession must never be shared across
+        # concurrent tasks — and the same pre-loaded learning state, so the
+        # lanes do not each re-run (and re-persist) learning_state. The
+        # brief is passed as a plain namespace: the lanes only read its id
+        # and data, and must not touch the main session's ORM object.
+        from app.db.session import Session
+
+        brief_ref = SimpleNamespace(id=brief.id, data=brief.data)
+        shared_learning = await generator.learning_context()
+
+        async def _lane_candidates(lane):
+            async with Session() as lane_db:
+                gen = GenerationService(lane_db, self.user_id, self.run.id)
+                gen._learning_state = shared_learning
+                # cache=False: the pool is cached on the main session below,
+                # after the gather — concurrent lane sessions must not each
+                # write the cache row (see cache_candidates).
+                pool, rejected = await gen.candidates(
+                    lane, objective, evidence[lane], list(exclude), brief_ref, cache=False
+                )
+                return lane, pool, rejected
+
         for lane in ("own", "leader", "trend"):
-            if not evidence[lane]:
+            if not evidence.get(lane):
                 blocked.append({"lane": lane, "reason": "source_unavailable"})
-                continue
-            pool = await generator.candidates(lane, objective, evidence[lane], exclude, brief)
+        for lane, pool, rejected in await asyncio.gather(
+            *[
+                _lane_candidates(lane)
+                for lane in ("own", "leader", "trend")
+                if evidence.get(lane)
+            ]
+        ):
+            await generator.cache_candidates(lane, pool, rejected, brief)
             if pool:
                 pools[lane] = pool
             else:
@@ -819,6 +855,24 @@ class EngineOrchestrator:
                 for pool in pools.values()
             ]
         await self._report(50, "candidates_ready")
+        soft_codes = {
+            "PROTECTED_SUBJECT_REVIEW_REQUIRED",
+            "SUBJECT_CONFIRMATION_REQUIRED",
+            "RISK_POLICY_CONFLICT",
+            "PERSISTENT_CONSTRAINT_CONFLICT",
+            "CONCEPT_CHANGED",
+            "SOURCE_MISMATCH",
+            "LLM_UNAVAILABLE",
+        }
+        sanitize = (
+            " Do not invent brand, product, dish, venue, or person names. "
+            "Stay generic unless the evidence already names the subject."
+        )
+        # Reuse of an already-saved idea for this brief is checked
+        # sequentially on the main session; only the LLM generate calls
+        # run in parallel, one DB session per lane (see _lane_candidates).
+        existing_by_lane = {}
+        pending = []
         for candidate in selected:
             lane = candidate["lane"]
             existing = await self.db.scalar(
@@ -832,60 +886,100 @@ class EngineOrchestrator:
                 from app.models.entities import ContentIdea
 
                 idea = await self.db.get(ContentIdea, existing.idea_id)
-                cards.append(
-                    {
-                        "idea_id": idea.id,
-                        "lane": lane,
-                        "format": existing.format,
-                        "objective": existing.objective,
-                        "content": idea.data,
-                        **existing.metadata_json,
-                    }
-                )
+                existing_by_lane[lane] = {
+                    "idea_id": idea.id,
+                    "lane": lane,
+                    "format": existing.format,
+                    "objective": existing.objective,
+                    "content": idea.data,
+                    **existing.metadata_json,
+                }
                 continue
+            pending.append(candidate)
+
+        async def _generate_lane(candidate, concept, instruction):
+            async with Session() as lane_db:
+                gen = GenerationService(lane_db, self.user_id, self.run.id)
+                gen._learning_state = shared_learning
+                return await gen.generate(
+                    candidate["lane"],
+                    candidate["format"],
+                    objective=objective,
+                    exclude=list(exclude),
+                    frozen_evidence=evidence[candidate["lane"]],
+                    concept=concept,
+                    instruction=instruction,
+                )
+
+        # Two attempt rounds, as before: round 0 with the selected concept,
+        # round 1 (sanitize, no concept) only for lanes whose round 0 raised
+        # a soft-code AppError. Rounds are gathered per round, not per lane,
+        # so a lane that succeeds in round 0 is never re-run. LLM_INVALID_OUTPUT
+        # is not retried here: GenerationService.generate() already falls back
+        # to the deterministic idea inside, so it never escapes to this loop.
+        lane_data = {}
+        lane_code = {}
+        remaining = list(pending)
+        for round_index, extra in enumerate(("", sanitize)):
+            if not remaining:
+                break
+            if monotonic() - started > 60:
+                # Soft 60 s budget: stop spending LLM time and use the
+                # deterministic fallback for the remaining lanes, as the
+                # last-resort loop already does on AppError.
+                for candidate in remaining:
+                    lane_data[candidate["lane"]] = generator._fallback_idea(
+                        candidate["lane"],
+                        candidate["format"],
+                        objective,
+                        evidence[candidate["lane"]],
+                    )
+                remaining = []
+                break
             base_instruction = (
                 f"Weekly execution guidance: {effort_guidance}. Adapt production effort within the time budget; do not treat format tests as fixed quotas."
                 if effort_guidance
                 else ""
             )
-            sanitize = (
-                " Do not invent brand, product, dish, venue, or person names. "
-                "Stay generic unless the evidence already names the subject."
-            )
-            data = None
-            # Two attempts only; attempts 2 and 3 of the old code were
-            # byte-identical. LLM_INVALID_OUTPUT is not retried here:
-            # GenerationService.generate() already falls back to the
-            # deterministic idea inside, so it never escapes to this loop.
-            soft_codes = {
-                "PROTECTED_SUBJECT_REVIEW_REQUIRED",
-                "SUBJECT_CONFIRMATION_REQUIRED",
-                "RISK_POLICY_CONFLICT",
-                "PERSISTENT_CONSTRAINT_CONFLICT",
-                "CONCEPT_CHANGED",
-                "SOURCE_MISMATCH",
-                "LLM_UNAVAILABLE",
-            }
-            last_code = "generation_failed"
-            for attempt, extra in enumerate(("", sanitize)):
-                try:
-                    data = await generator.generate(
-                        lane,
-                        candidate["format"],
-                        objective=objective,
-                        exclude=exclude,
-                        frozen_evidence=evidence[lane],
-                        concept=candidate if attempt == 0 else None,
+            outcomes = await asyncio.gather(
+                *[
+                    _generate_lane(
+                        candidate,
+                        concept=candidate if round_index == 0 else None,
                         instruction=f"{base_instruction}{extra}".strip(),
                     )
-                    break
-                except AppError as exc:
-                    last_code = exc.code.lower()
-                    if exc.code not in soft_codes:
-                        raise
-                    continue
+                    for candidate in remaining
+                ],
+                return_exceptions=True,
+            )
+            next_remaining = []
+            for candidate, outcome in zip(remaining, outcomes):
+                lane = candidate["lane"]
+                if isinstance(outcome, AppError):
+                    lane_code[lane] = outcome.code.lower()
+                    if outcome.code in soft_codes and round_index == 0:
+                        next_remaining.append(candidate)
+                    elif outcome.code in soft_codes:
+                        continue  # data stays None -> blocked below
+                    else:
+                        raise outcome
+                elif isinstance(outcome, BaseException):
+                    raise outcome
+                else:
+                    lane_data[lane] = outcome
+            remaining = next_remaining
+        # Save sequentially on the main session, in selected order, exactly
+        # as the old sequential loop did.
+        for candidate in selected:
+            lane = candidate["lane"]
+            if lane in existing_by_lane:
+                cards.append(existing_by_lane[lane])
+                continue
+            data = lane_data.get(lane)
             if data is None:
-                blocked.append({"lane": lane, "reason": last_code})
+                blocked.append(
+                    {"lane": lane, "reason": lane_code.get(lane, "generation_failed")}
+                )
                 continue
             data["category"] = candidate["category"]
             idea = await generator.save(
@@ -893,15 +987,15 @@ class EngineOrchestrator:
                 metadata={
                     "brief_id": brief.id,
                     "daily_date": str(day),
-                    "candidate_index": candidate["index"],
-                    "format_decision": candidate["format_decision"],
+                    "candidate_index": candidate.get("index"),
+                    "format_decision": candidate.get("format_decision"),
                     "weekly_strategy": weekly_execution,
                 },
             )
             await self.db.commit()
             exclude.append(data["content"])
             cards.append(
-                {"idea_id": idea.id, **data, "format_decision": candidate["format_decision"]}
+                {"idea_id": idea.id, **data, "format_decision": candidate.get("format_decision")}
             )
             await self._report(50 + round(25 * len(cards) / 3), "card_saved")
         # Last-resort: never leave Daily 3 short of three cards for the demo path.
@@ -918,17 +1012,22 @@ class EngineOrchestrator:
                 if lane_evidence[0].get("format") in {"reel", "carousel", "static"}
                 else "reel"
             )
-            try:
-                data = await generator.generate(
-                    lane,
-                    fmt,
-                    objective=objective,
-                    exclude=exclude,
-                    frozen_evidence=lane_evidence,
-                    instruction="Keep this practical and generic for a first pack.",
-                )
-            except AppError:
+            if monotonic() - started > 60:
+                # Soft 60 s budget: do not spend more LLM time filling a
+                # missing lane; use the deterministic fallback directly.
                 data = generator._fallback_idea(lane, fmt, objective, lane_evidence)
+            else:
+                try:
+                    data = await generator.generate(
+                        lane,
+                        fmt,
+                        objective=objective,
+                        exclude=exclude,
+                        frozen_evidence=lane_evidence,
+                        instruction="Keep this practical and generic for a first pack.",
+                    )
+                except AppError:
+                    data = generator._fallback_idea(lane, fmt, objective, lane_evidence)
             data["category"] = lane
             idea = await generator.save(
                 data,

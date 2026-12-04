@@ -6,7 +6,6 @@ from datetime import timedelta
 from statistics import median
 from zoneinfo import ZoneInfo
 
-import structlog
 from sqlalchemy import select
 
 from app.core.errors import AppError
@@ -23,50 +22,6 @@ DEFAULT_OVERLAYS = {
     "finance": ["investment", "trading", "guaranteed return", "loan"],
     "legal": ["legal advice", "lawsuit", "contract law"],
 }
-
-
-def _ground_identity(inferred: IdentityInference, source: dict) -> IdentityInference:
-    """Keep only observations grounded in the exact owned source payload.
-
-    The schema validator remains strict for callers that validate with a source
-    context. The LLM path can return a structurally valid identity object so we
-    can discard a bad model observation and continue the creator workflow.
-    """
-
-    sources = {row.get("id"): row for row in source.get("sources", []) if row.get("id")}
-    kept = []
-    dropped = []
-    for index, item in enumerate(inferred.observations):
-        row = sources.get(item.source_id)
-        reason = None
-        if not row:
-            reason = "source_not_found"
-        elif item.quote not in str(row.get("text") or ""):
-            reason = "quote_not_exact_substring"
-        elif item.kind == "visual_identity" and (
-            row.get("modality") != "image_observations"
-            or not item.source_id.endswith(":visual")
-        ):
-            reason = "visual_source_not_image_observation"
-        if reason:
-            dropped.append({"index": index, "source_id": item.source_id, "kind": item.kind, "reason": reason})
-            structlog.get_logger().warning(
-                "identity_observation_dropped",
-                index=index,
-                source_id=item.source_id,
-                kind=item.kind,
-                reason=reason,
-                quote=item.quote[:300],
-            )
-            continue
-        kept.append(item)
-
-    limitations = list(inferred.limitations)
-    if dropped:
-        limitations.append(
-            f"{len(dropped)} model identity observation(s) were discarded because their source quote or modality was not grounded."
-        )
-    return IdentityInference(observations=kept, limitations=limitations[:15])
 
 
 async def account(db, user_id):
@@ -294,29 +249,34 @@ async def refresh(db, user_id, run_id=None):
         started = now()
         try:
             inferred = await client.generate("creator_identity", source, IdentityInference)
-            inferred = _ground_identity(inferred, source)
+            inferred = IdentityInference.model_validate(
+                inferred.model_dump(), context={"source": source}
+            )
         except AppError as exc:
-            if exc.code in {
-                "PROCESSING_CONSENT_REQUIRED",
-                "JOB_CANCELLED",
-                "CONFIGURATION_ERROR",
-            }:
-                raise
-            prior_observations = (previous.data.get("observations", []) if previous else [])
-            prior_limitations = list(previous.data.get("limitations", []) if previous else [])
-            prior_limitations.append(
-                f"Identity model output was unavailable ({exc.code}); prior grounded identity was retained."
-                if previous
-                else f"Identity model output was unavailable ({exc.code}); no identity observations were saved."
-            )
-            inferred = IdentityInference(
-                observations=prior_observations,
-                limitations=prior_limitations[:15],
-            )
+            # Fail-safe, not fail-the-job: creator_identity is one input
+            # to the ENGINE job, not the job itself. Live failure Dec 4
+            # 2026, job 90b89de7: identity failed 4x on one grounded
+            # quote/visual rule and the whole ENGINE job died with
+            # LLM_INVALID_OUTPUT after 70s, even though analysis and
+            # niche_mix had already succeeded. Keep the previous
+            # identity when there is one; otherwise use empty
+            # observations with a limitation and let the job continue.
+            # The schema validator is unchanged and still rejects
+            # ungrounded observations when called directly.
+            import structlog
+
             structlog.get_logger().warning(
                 "creator_identity_fallback",
-                error_code=exc.code,
-                reused_previous=bool(previous),
+                error_code=getattr(exc, "code", None),
+                previous_available=previous is not None,
+            )
+            if previous:
+                return {"id": previous.id, **previous.data, "reused": True}
+            inferred = IdentityInference(
+                observations=[],
+                limitations=[
+                    "Creator identity could not be grounded from the supplied sources; no observations were used."
+                ],
             )
         from app.services.analysis_provenance import call_provenance
 

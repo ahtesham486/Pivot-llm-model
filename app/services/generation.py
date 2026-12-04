@@ -2,6 +2,7 @@ from datetime import timedelta
 
 from pydantic import BaseModel
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.errors import AppError
 from app.models.engine import CreatorProfile, EngineEvent, IngestedPost, SourceEvidence
@@ -685,7 +686,39 @@ class GenerationService:
         data["pattern_source_guards"] = pattern_guards
         return data
 
-    async def candidates(self, lane, objective, evidence, exclude, brief):
+    async def cache_candidates(self, lane, candidates, rejected, brief):
+        """Persist a candidate pool for a lane (candidate_pool EngineEvent).
+
+        Called by candidates() itself (cache=True), or by the Daily 3
+        orchestrator after gathering parallel lanes: the pools are computed
+        concurrently but cached sequentially on one session. Concurrent
+        AsyncSessions sharing one connection (the sqlite test harness, and
+        any single-connection pool) can lose each other's uncommitted
+        inserts when their transactions nest via SAVEPOINTs — Dec 4 fix
+        testing showed the trend lane's committed row vanishing. One
+        session writing the cache rows avoids that entirely.
+        """
+        event_key = f"candidates:{brief.id}:{lane}"
+        try:
+            self.db.add(
+                EngineEvent(
+                    user_id=self.user_id,
+                    event_key=event_key,
+                    kind="candidate_pool",
+                    subject_id=brief.id,
+                    data={"candidates": candidates, "rejected": rejected, "shown_indices": []},
+                )
+            )
+            await self.db.commit()
+        except IntegrityError:
+            # A duplicate attempt for the same brief+lane already cached
+            # this pool (Dec 4 Daily 3: concurrent run_step attempts
+            # blocked for 8+ minutes on INSERT INTO engine_events, unique
+            # key (user_id, event_key)). Roll back and keep the cached
+            # pool; the caller already holds its own copy of the pool.
+            await self.db.rollback()
+
+    async def candidates(self, lane, objective, evidence, exclude, brief, *, cache=True):
         from app.services.identity import effective_profile, generation_policy
         from app.services.privacy import assert_sources_live
 
@@ -697,7 +730,7 @@ class GenerationService:
             )
         )
         if prior:
-            return prior.data["candidates"]
+            return prior.data["candidates"], list((prior.data or {}).get("rejected") or [])
         candidates, rejected = [], []
         try:
             result = await self.llm.generate(
@@ -716,9 +749,32 @@ class GenerationService:
             )
             if result.lane != lane:
                 raise AppError("SOURCE_MISMATCH", "Candidate batch changed source lane", 502)
+            dropped_ungrounded = False
             for index, item in enumerate(result.candidates):
                 candidate = item.model_dump(mode="json")
-                validate_references(candidate, evidence)
+                try:
+                    validate_references(candidate, evidence)
+                except AppError as exc:
+                    if exc.code not in {
+                        "UNKNOWN_EVIDENCE",
+                        "METRIC_MISMATCH",
+                        "UNGROUNDED_OUTPUT",
+                        "UNVERIFIED_NUMERIC_CLAIM",
+                    }:
+                        raise
+                    # Drop the ungrounded candidate instead of failing the
+                    # whole batch (Dec 4 Daily 3: one candidate citing an
+                    # evidence ID outside the frozen brief killed all three
+                    # candidates — same family as the creator_identity
+                    # exact-quote failure). Dropping is grounding, not
+                    # weakening: nothing invented is kept. If every
+                    # candidate is dropped, the deterministic fallback
+                    # below runs instead.
+                    dropped_ungrounded = True
+                    rejected.append(
+                        {"index": index, "reason": f"ungrounded:{exc.code.lower()}"}
+                    )
+                    continue
                 if not freshness(
                     candidate, [{"id": str(i), "data": row} for i, row in enumerate(exclude)]
                 )["eligible"]:
@@ -762,6 +818,15 @@ class GenerationService:
                         **candidate,
                     }
                 )
+            if not candidates and dropped_ungrounded:
+                # Every candidate was ungrounded: fall through to the
+                # deterministic fallback below instead of returning an
+                # empty pool for the lane.
+                raise AppError(
+                    "LLM_INVALID_OUTPUT",
+                    "All candidates cited evidence outside the frozen brief",
+                    502,
+                )
         except AppError as exc:
             if exc.code not in {
                 "LLM_UNAVAILABLE",
@@ -800,17 +865,9 @@ class GenerationService:
                     }
                 )
                 rejected.append({"index": index, "reason": f"llm_fallback:{exc.code.lower()}"})
-        self.db.add(
-            EngineEvent(
-                user_id=self.user_id,
-                event_key=event_key,
-                kind="candidate_pool",
-                subject_id=brief.id,
-                data={"candidates": candidates, "rejected": rejected, "shown_indices": []},
-            )
-        )
-        await self.db.commit()
-        return candidates
+        if cache:
+            await self.cache_candidates(lane, candidates, rejected, brief)
+        return candidates, rejected
 
     async def save(self, result, *, metadata=None):
         from app.services.learning import validate_pattern_guards

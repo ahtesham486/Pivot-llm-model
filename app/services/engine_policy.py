@@ -239,7 +239,9 @@ def validate_references(data, evidence):
         source = registry.get(citation["source_id"])
         if source is None:
             raise AppError(
-                "UNKNOWN_EVIDENCE", "Model referenced evidence outside frozen brief", 502
+                "UNKNOWN_EVIDENCE",
+                f"Model referenced evidence outside frozen brief: {citation['source_id']}",
+                502,
             )
         metric = citation.get("metric")
         if metric:
