@@ -119,6 +119,39 @@ def _tail(text: str, chars: int = 300) -> str:
     return text[-chars:] if len(text) > chars else text
 
 
+def _identity_grounding_failures(parsed: dict, data: dict) -> list[dict]:
+    """Return per-observation grounding failures for actionable diagnostics."""
+    sources = {row.get("id"): row for row in data.get("sources", []) if row.get("id")}
+    failures = []
+    for index, item in enumerate(parsed.get("observations") or []):
+        if not isinstance(item, dict):
+            continue
+        source_id = item.get("source_id")
+        quote = item.get("quote")
+        row = sources.get(source_id)
+        reason = None
+        if not row:
+            reason = "source_id is not an owned source"
+        elif not isinstance(quote, str) or quote not in str(row.get("text") or ""):
+            reason = "quote is not an exact substring of the owned source text"
+        elif item.get("kind") == "visual_identity" and (
+            row.get("modality") != "image_observations"
+            or not str(source_id).endswith(":visual")
+        ):
+            reason = "visual_identity requires an image_observations source ending in :visual"
+        if reason:
+            failures.append(
+                {
+                    "path": ["observations", index],
+                    "type": "grounding_error",
+                    "message": reason,
+                    "source_id": source_id,
+                    "quote": str(quote or "")[:300],
+                }
+            )
+    return failures
+
+
 def extract_json_object(content: str) -> str:
     """Pull a JSON object out of raw model text (fences, prose wrappers)."""
     text = (content or "").strip()
@@ -654,6 +687,7 @@ class LLMClient:
                     )
                     raise
                 raw = ""
+                parsed = None
                 try:
                     message = response["choices"][0]["message"]
                     if not isinstance(message, dict):
@@ -704,6 +738,13 @@ class LLMClient:
                             }
                         ]
                     )
+                    identity_grounding_failures = (
+                        _identity_grounding_failures(parsed, data)
+                        if schema.__name__ == "IdentityInference" and isinstance(parsed, dict)
+                        else []
+                    )
+                    if identity_grounding_failures:
+                        failures = identity_grounding_failures
                     choices = response.get("choices") or []
                     if not isinstance(choices, list):
                         choices = []
@@ -738,13 +779,27 @@ class LLMClient:
                         usage,
                         False,
                         error={
-                            "validation_failures": len(failures),
+                            "validation_failures": failures,
                             "finish_reason": finish_reason,
                         },
                         finish_reason=finish_reason,
                         content_len=len(raw),
                         content_tail=_tail(raw),
                     )
+                    if (
+                        schema.__name__ == "IdentityInference"
+                        and identity_grounding_failures
+                        and isinstance(parsed, dict)
+                    ):
+                        # Keep structural validation strict, but defer source
+                        # grounding to identity.refresh(), which drops only
+                        # the invalid observations and preserves the job.
+                        output = schema.model_validate(parsed)
+                        structlog.get_logger().warning(
+                            "identity_grounding_deferred",
+                            failures=identity_grounding_failures,
+                        )
+                        return output
                     if repair == 1:
                         last_error = AppError(
                             "LLM_INVALID_OUTPUT",

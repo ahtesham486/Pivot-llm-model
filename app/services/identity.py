@@ -6,6 +6,7 @@ from datetime import timedelta
 from statistics import median
 from zoneinfo import ZoneInfo
 
+import structlog
 from sqlalchemy import select
 
 from app.core.errors import AppError
@@ -22,6 +23,50 @@ DEFAULT_OVERLAYS = {
     "finance": ["investment", "trading", "guaranteed return", "loan"],
     "legal": ["legal advice", "lawsuit", "contract law"],
 }
+
+
+def _ground_identity(inferred: IdentityInference, source: dict) -> IdentityInference:
+    """Keep only observations grounded in the exact owned source payload.
+
+    The schema validator remains strict for callers that validate with a source
+    context. The LLM path can return a structurally valid identity object so we
+    can discard a bad model observation and continue the creator workflow.
+    """
+
+    sources = {row.get("id"): row for row in source.get("sources", []) if row.get("id")}
+    kept = []
+    dropped = []
+    for index, item in enumerate(inferred.observations):
+        row = sources.get(item.source_id)
+        reason = None
+        if not row:
+            reason = "source_not_found"
+        elif item.quote not in str(row.get("text") or ""):
+            reason = "quote_not_exact_substring"
+        elif item.kind == "visual_identity" and (
+            row.get("modality") != "image_observations"
+            or not item.source_id.endswith(":visual")
+        ):
+            reason = "visual_source_not_image_observation"
+        if reason:
+            dropped.append({"index": index, "source_id": item.source_id, "kind": item.kind, "reason": reason})
+            structlog.get_logger().warning(
+                "identity_observation_dropped",
+                index=index,
+                source_id=item.source_id,
+                kind=item.kind,
+                reason=reason,
+                quote=item.quote[:300],
+            )
+            continue
+        kept.append(item)
+
+    limitations = list(inferred.limitations)
+    if dropped:
+        limitations.append(
+            f"{len(dropped)} model identity observation(s) were discarded because their source quote or modality was not grounded."
+        )
+    return IdentityInference(observations=kept, limitations=limitations[:15])
 
 
 async def account(db, user_id):
@@ -247,10 +292,32 @@ async def refresh(db, user_id, run_id=None):
         return {"id": previous.id, **previous.data, "reused": True}
     if source["sources"]:
         started = now()
-        inferred = await client.generate("creator_identity", source, IdentityInference)
-        inferred = IdentityInference.model_validate(
-            inferred.model_dump(), context={"source": source}
-        )
+        try:
+            inferred = await client.generate("creator_identity", source, IdentityInference)
+            inferred = _ground_identity(inferred, source)
+        except AppError as exc:
+            if exc.code in {
+                "PROCESSING_CONSENT_REQUIRED",
+                "JOB_CANCELLED",
+                "CONFIGURATION_ERROR",
+            }:
+                raise
+            prior_observations = (previous.data.get("observations", []) if previous else [])
+            prior_limitations = list(previous.data.get("limitations", []) if previous else [])
+            prior_limitations.append(
+                f"Identity model output was unavailable ({exc.code}); prior grounded identity was retained."
+                if previous
+                else f"Identity model output was unavailable ({exc.code}); no identity observations were saved."
+            )
+            inferred = IdentityInference(
+                observations=prior_observations,
+                limitations=prior_limitations[:15],
+            )
+            structlog.get_logger().warning(
+                "creator_identity_fallback",
+                error_code=exc.code,
+                reused_previous=bool(previous),
+            )
         from app.services.analysis_provenance import call_provenance
 
         provenance.update(await call_provenance(db, user_id, run_id, "creator_identity", started))
