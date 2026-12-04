@@ -696,13 +696,18 @@ class GenerationService:
 
             if re.search(r"@[\w.]+|https?://(?:www\.)?instagram.com/", str(data)):
                 raise AppError("LEADER_IDENTITY_LEAK", "Writer output exposed source identity", 502)
-        # Keep explicit fallback labeling when the model was unavailable.
-        if not data.get("starter_label"):
-            data["starter"] = payload["starter"]
-            if payload["starter"]:
-                data["starter_label"] = "Starter suggestion — Pivot is still learning"
-        elif "starter" not in data:
+        # The starter badge means "this card is the deterministic
+        # fallback template", not "the own lane's evidence is thin". A
+        # successful AI card is never a starter, even when the own lane
+        # has no qualified_positive evidence — that thin-evidence
+        # honesty already lives in the card's limitations field.
+        # payload["starter"] is still passed to the model prompt, so the
+        # model knows the own lane is identity-led starter advice.
+        if data.get("starter_label") == "Starter pack":
             data["starter"] = True
+        else:
+            data["starter"] = False
+            data.pop("starter_label", None)
         data["pattern_source_guards"] = pattern_guards
         return data
 

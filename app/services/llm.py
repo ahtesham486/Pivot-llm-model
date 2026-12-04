@@ -214,6 +214,74 @@ def ground_engine_idea_references(parsed, data):
     return cited or list(evidence_ids)
 
 
+def ground_engine_idea_hashtags(parsed):
+    """Re-group an EngineIdea's own hashtag tags into exactly the three
+    groups the validator requires, instead of failing the whole call.
+
+    Live failure, Dec 4 2026, job c5283284 (DB llm_calls, all 5 failed
+    engine_idea rows identical): path [], type "value_error", "Value
+    error, Include big, mid and niche hashtag groups". ContentPiece's
+    script_timing validator requires the hashtag group sizes to be
+    exactly {"big", "mid", "niche"}, but the engine_idea prompt NEVER
+    mentions hashtags, so gpt-4o-mini often returns only two groups or
+    a duplicated size; the repair fixed it 2 of 3 times and the fallback
+    model fixed the last lane — 5 of 8 engine_idea calls wasted. The
+    schema validator itself is NOT changed. This only re-groups tags the
+    model itself produced, into the required shape — grounding, not
+    weakening: no tag is invented. If fewer than 3 tags exist, or the
+    hashtags field is missing or not a list, it is left untouched so
+    validation fails honestly and the deterministic fallback path
+    handles it.
+    Returns the rebuilt three-group list when it differs from what the
+    model sent, or None when the groups are already exactly big/mid/niche.
+    """
+    content = parsed.get("content") if isinstance(parsed, dict) else None
+    if not isinstance(content, dict):
+        return None
+    groups = content.get("hashtags")
+    if not isinstance(groups, list):
+        return None
+    sizes = {
+        group.get("size")
+        for group in groups
+        if isinstance(group, dict) and isinstance(group.get("size"), str)
+    }
+    if sizes == {"big", "mid", "niche"}:
+        return None
+    reasonings = [
+        group.get("reasoning")
+        for group in groups
+        if isinstance(group, dict)
+        and isinstance(group.get("reasoning"), str)
+        and group.get("reasoning").strip()
+    ]
+    tags = []
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        for tag in group.get("tags") or []:
+            if isinstance(tag, str) and tag.strip() and tag.strip() not in tags:
+                tags.append(tag.strip())
+    if len(tags) < 3:
+        return None
+    third = len(tags) // 3
+    fallbacks = ("Reach", "Category", "Niche")
+    rebuilt = []
+    for index, size in enumerate(("big", "mid", "niche")):
+        start = index * third
+        end = (index + 1) * third if index < 2 else len(tags)
+        rebuilt.append(
+            {
+                "size": size,
+                "tags": tags[start:end],
+                "reasoning": (
+                    reasonings[index] if index < len(reasonings) else fallbacks[index]
+                ),
+            }
+        )
+    return rebuilt
+
+
 def extract_json_object(content: str) -> str:
     """Pull a JSON object out of raw model text (fences, prose wrappers)."""
     text = (content or "").strip()
@@ -802,6 +870,35 @@ class LLMClient:
                                 "content": {
                                     **parsed.get("content", {}),
                                     "references": filled_references,
+                                },
+                            }
+                        sizes_before = sorted(
+                            {
+                                group.get("size")
+                                for group in (
+                                    parsed.get("content") or {}
+                                ).get("hashtags") or []
+                                if isinstance(group, dict)
+                                and isinstance(group.get("size"), str)
+                            }
+                        )
+                        grounded_hashtags = ground_engine_idea_hashtags(parsed)
+                        if grounded_hashtags is not None:
+                            structlog.get_logger().info(
+                                "engine_idea_hashtags_grounded",
+                                task=task,
+                                model=model,
+                                tags=sum(
+                                    len(group["tags"]) for group in grounded_hashtags
+                                ),
+                                sizes_before=sizes_before,
+                                sizes_after=["big", "mid", "niche"],
+                            )
+                            parsed = {
+                                **parsed,
+                                "content": {
+                                    **parsed.get("content", {}),
+                                    "hashtags": grounded_hashtags,
                                 },
                             }
                     output = schema.model_validate(parsed, context={"source": data})

@@ -44,3 +44,5 @@ that beat, not a one-line summary of what the beat is about. shot_list must give
 per beat (camera/framing plus exactly what is visible on screen), and on_screen_text must match
 the beats in order, so a creator can shoot the reel from this package alone without guessing what
 to say or show.
+content.hashtags MUST be exactly three groups with sizes "big", "mid" and "niche", each with at
+least one tag; never return fewer groups, never duplicate a size.
