@@ -1,3 +1,4 @@
+import json
 from datetime import timedelta
 
 import structlog
@@ -41,6 +42,13 @@ def _trim_exclusions(exclude, limit=60):
                 }
             )
     return trimmed
+
+
+def _plain_json(value):
+    """Detach frozen brief JSON before helpers annotate or normalise it."""
+    if value is None:
+        return None
+    return json.loads(json.dumps(value, default=str))
 
 
 LANE_EVIDENCE_ORIGIN = {
@@ -685,7 +693,7 @@ class GenerationService:
         from app.services.identity import effective_profile, enforce_subjects, generation_policy
 
         evidence = (
-            frozen_evidence
+            _plain_json(frozen_evidence)
             if frozen_evidence is not None
             else await self.evidence(lane, platform=platform)
         )
@@ -693,7 +701,7 @@ class GenerationService:
         # can never ground a card, even if a stale frozen brief holds it.
         evidence = [
             item
-            for item in real_evidence(evidence)
+            for item in real_evidence(_plain_json(evidence))
             if not item.get("platform") or str(item["platform"]).lower() == platform
         ]
         from app.services.privacy import assert_sources_live
@@ -962,7 +970,7 @@ class GenerationService:
         # enter a candidate pool.
         evidence = [
             item
-            for item in real_evidence(evidence)
+            for item in real_evidence(_plain_json(evidence))
             if not item.get("platform") or str(item["platform"]).lower() == platform
         ]
         if not evidence:
@@ -1109,14 +1117,28 @@ class GenerationService:
                     "All candidates cited evidence outside the frozen brief",
                     502,
                 )
-        except AppError as exc:
-            if exc.code not in {
+        except Exception as exc:
+            allowed_codes = {
                 "LLM_UNAVAILABLE",
                 "LLM_INVALID_OUTPUT",
                 "SOURCE_MISMATCH",
                 "INVALID_FIT",
-            }:
+            }
+            # Known non-retryable application errors still propagate.  Any
+            # unexpected per-lane failure is degraded to the deterministic
+            # evidence fallback so one malformed concurrent lane cannot abort
+            # the complete Daily 3 package.
+            if isinstance(exc, AppError) and exc.code not in allowed_codes:
                 raise
+            error_code = exc.code if isinstance(exc, AppError) else type(exc).__name__
+            structlog.get_logger().warning(
+                "candidate_generation_fallback",
+                user_id=self.user_id,
+                run_id=self.run_id,
+                lane=lane,
+                error_code=error_code,
+                error=str(exc)[:240],
+            )
             # Deterministic fallback keeps Daily 3 moving when free models flake.
             for index, item in enumerate(evidence[:5]):
                 title = (item.get("topic") or item.get("caption") or "Source idea").strip()
@@ -1148,7 +1170,9 @@ class GenerationService:
                         "evidence": [{"source_id": item["id"]}],
                     }
                 )
-                rejected.append({"index": index, "reason": f"llm_fallback:{exc.code.lower()}"})
+                rejected.append(
+                    {"index": index, "reason": f"llm_fallback:{error_code.lower()}"}
+                )
         if cache:
             await self.cache_candidates(lane, candidates, rejected, brief)
         return candidates, rejected

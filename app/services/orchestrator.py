@@ -1,9 +1,11 @@
 import asyncio
+import json
 from datetime import timedelta
 from time import monotonic
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+import structlog
 from sqlalchemy import select
 
 from app.core.errors import AppError
@@ -22,6 +24,21 @@ from app.services.generation import GenerationService
 from app.services.identity import effective_profile
 from app.services.planner import PlannerService
 from app.services.versions import VersionService
+
+
+def _plain_json(value):
+    """Return a mutable JSON copy of data read from a frozen brief.
+
+    ``IntelligenceBrief.data`` is recursively wrapped in read-only dict/list
+    objects after it is loaded.  Daily 3 passes evidence through candidate and
+    generation helpers which normalise/redact/annotate nested values.  Those
+    helpers must receive a detached copy; the persisted brief itself must stay
+    immutable.  A JSON round-trip also avoids ``deepcopy`` preserving the
+    FrozenBriefDict/FrozenBriefList subclasses.
+    """
+    if value is None:
+        return None
+    return json.loads(json.dumps(value, default=str))
 
 
 class EngineOrchestrator:
@@ -747,7 +764,7 @@ class EngineOrchestrator:
             brief = await self.db.get(IntelligenceBrief, prior.brief_id)
             if brief is None:
                 raise AppError("BRIEF_EXPIRED", "Today's brief is missing; wait for the next day", 409)
-            evidence = dict((brief.data or {}).get("evidence") or {})
+            evidence = _plain_json((brief.data or {}).get("evidence") or {})
             objective = (brief.data or {}).get("objective") or "both"
             # F091: refilling a lane creates a new brief version; the
             # frozen brief row is never mutated in place.
@@ -764,14 +781,14 @@ class EngineOrchestrator:
                     self.db, self.user_id, brief.id, updates, commit=False
                 )
                 prior.brief_id = brief.id
-                evidence = dict((brief.data or {}).get("evidence") or {})
+                evidence = _plain_json((brief.data or {}).get("evidence") or {})
                 await self.db.commit()
             await self._report(25, "evidence_ready")
             blocked = list((prior.data or {}).get("blocked_lanes") or [])
             blocked = [b for b in blocked if isinstance(b, dict) and b.get("lane") not in missing]
             cards = list(existing_cards)
             exclude = [c.get("content") for c in cards if isinstance(c.get("content"), dict)]
-            weekly_execution = (brief.data or {}).get("weekly_strategy")
+            weekly_execution = _plain_json((brief.data or {}).get("weekly_strategy"))
             for lane in missing:
                 lane_evidence = evidence.get(lane) or []
                 if not lane_evidence:
@@ -915,9 +932,9 @@ class EngineOrchestrator:
                 brief = None  # never reuse another platform's frozen brief
         candidate_pool_summary = None
         if brief is not None:
-            evidence = dict(brief.data.get("evidence") or {})
+            evidence = _plain_json(brief.data.get("evidence") or {})
             objective = brief.data.get("objective") or "both"
-            candidate_pool_summary = (brief.data or {}).get("candidate_pool")
+            candidate_pool_summary = _plain_json((brief.data or {}).get("candidate_pool"))
             # F091: if a lane was empty when the brief froze (e.g. trends
             # arrived later), refill creates a NEW brief version; the
             # frozen brief is never mutated in place.
@@ -945,7 +962,7 @@ class EngineOrchestrator:
                 checkpoint.subject_id = brief.id
                 checkpoint.data = {"brief_id": brief.id}
                 await self.db.commit()
-                evidence = dict(brief.data.get("evidence") or {})
+                evidence = _plain_json(brief.data.get("evidence") or {})
         else:
             evidence = {
                 lane: await generator.evidence(lane, platform=platform)
@@ -1035,7 +1052,7 @@ class EngineOrchestrator:
                     expires_at=now() + timedelta(days=1),
                 )
         await self._report(25, "evidence_ready")
-        weekly_execution = brief.data.get("weekly_strategy")
+        weekly_execution = _plain_json(brief.data.get("weekly_strategy"))
         effort_guidance = weekly_execution["day"] if weekly_execution else None
         if effort_guidance and effort_guidance["action"] == "rest":
             # A deliberate manual request can prepare bank content on a rest day.
@@ -1054,7 +1071,10 @@ class EngineOrchestrator:
         # and data, and must not touch the main session's ORM object.
         from app.db.session import Session
 
-        brief_ref = SimpleNamespace(id=brief.id, data=brief.data)
+        # Do not leak recursively frozen ORM JSON into concurrent lane
+        # helpers.  The brief remains immutable; workers operate on a mutable
+        # detached snapshot only.
+        brief_ref = SimpleNamespace(id=brief.id, data=_plain_json(brief.data))
         shared_learning = (
             await generator.learning_context() if platform == "instagram" else None
         )
@@ -1088,13 +1108,31 @@ class EngineOrchestrator:
                         ),
                     }
                 )
-        for lane, pool, rejected in await asyncio.gather(
-            *[
-                _lane_candidates(lane)
-                for lane in ("own", "leader", "trend")
-                if evidence.get(lane)
-            ]
-        ):
+        candidate_lanes = [
+            lane for lane in ("own", "leader", "trend") if evidence.get(lane)
+        ]
+        candidate_results = await asyncio.gather(
+            *[_lane_candidates(lane) for lane in candidate_lanes],
+            return_exceptions=True,
+        )
+        for lane, lane_result in zip(candidate_lanes, candidate_results):
+            if isinstance(lane_result, asyncio.CancelledError):
+                raise lane_result
+            if isinstance(lane_result, BaseException):
+                # Candidate lanes are independent. A malformed provider
+                # response or a transient lane-specific exception must not
+                # discard the other lanes or force a whole-step retry.
+                structlog.get_logger().warning(
+                    "daily_candidate_lane_failed",
+                    run_id=self.run.id,
+                    user_id=self.user_id,
+                    lane=lane,
+                    error_type=type(lane_result).__name__,
+                    error=str(lane_result)[:240],
+                )
+                blocked.append({"lane": lane, "reason": "candidate_generation_failed"})
+                continue
+            _, pool, rejected = lane_result
             await generator.cache_candidates(lane, pool, rejected, brief)
             if pool:
                 pools[lane] = pool
@@ -1333,7 +1371,17 @@ class EngineOrchestrator:
                         instruction="Keep this practical and generic for a first pack.",
                         platform=platform,
                     )
-                except AppError:
+                except Exception as exc:
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    structlog.get_logger().warning(
+                        "daily_lane_fallback",
+                        run_id=self.run.id,
+                        user_id=self.user_id,
+                        lane=lane,
+                        error_type=type(exc).__name__,
+                        error=str(exc)[:240],
+                    )
                     data = generator._fallback_idea(lane, fmt, objective, lane_evidence)
             data["category"] = lane
             idea = await generator.save(

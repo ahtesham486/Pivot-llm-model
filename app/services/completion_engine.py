@@ -1762,6 +1762,57 @@ async def build_candidate_pool(
         if value is not None and not _is_placeholder(item["data"]):
             lane_metrics[item["lane"]].append(value)
 
+    # The semantic freshness gate may need an embedding for the first twelve
+    # observations.  Running those calls one-by-one made a candidate-pool
+    # build wait up to 12 * the provider timeout before the actual Daily 3
+    # lanes could start.  Keep the same semantic method and timeout, but run
+    # a small bounded batch so a provider slowdown cannot serialize the whole
+    # engine step.  ``return_exceptions`` is intentional: one failed embed is
+    # already handled by semantic_similarity as a labelled lexical fallback.
+    semantic_results = {}
+    if llm is not None and raw:
+        semantic_sem = asyncio.Semaphore(4)
+
+        async def _semantic_batch_item(index, candidate):
+            async with semantic_sem:
+                # ``LLMClient.embed`` also reads/writes its provider cache.
+                # Give each concurrent embedding its own AsyncSession; sharing
+                # the lane's session would make SQLAlchemy reject overlapping
+                # operations and silently turn the whole batch into lexical
+                # fallback.
+                from app.db.session import Session
+                from app.services.llm import LLMClient
+
+                async with Session() as semantic_db:
+                    semantic_llm = LLMClient(
+                        semantic_db,
+                        user_id,
+                        run_id=getattr(llm, "run_id", None),
+                        client=getattr(llm, "client", None),
+                        redis=getattr(llm, "redis", None),
+                    )
+                    return index, await semantic_similarity(
+                        semantic_db,
+                        user_id,
+                        _text_of(candidate["data"]),
+                        prior_items,
+                        llm=semantic_llm if index < 12 else None,
+                        stored_embeddings=stored_embeddings,
+                    )
+
+        batch = await asyncio.gather(
+            *[
+                _semantic_batch_item(index, candidate)
+                for index, candidate in enumerate(raw[:12])
+            ],
+            return_exceptions=True,
+        )
+        for item_result in batch:
+            if isinstance(item_result, Exception):
+                continue
+            index, result = item_result
+            semantic_results[index] = result
+
     for item_index, item in enumerate(raw):
         data = item["data"]
         gates = []
@@ -1785,14 +1836,17 @@ async def build_candidate_pool(
         # Semantic gate is bounded: at most 12 candidate embeddings per
         # pool build (Daily3 latency); beyond that the labelled lexical
         # method is used.
-        method, scored = await semantic_similarity(
-            db,
-            user_id,
-            text,
-            prior_items,
-            llm=llm if item_index < 12 else None,
-            stored_embeddings=stored_embeddings,
-        )
+        if item_index in semantic_results:
+            method, scored = semantic_results[item_index]
+        else:
+            method, scored = await semantic_similarity(
+                db,
+                user_id,
+                text,
+                prior_items,
+                llm=None,
+                stored_embeddings=stored_embeddings,
+            )
         conflicts = [s for s in scored if s["similarity"] >= 0.85]
         if conflicts:
             gates.append("freshness_duplicate_90d")
