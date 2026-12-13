@@ -1052,11 +1052,23 @@ class Pipeline:
                     ],
                 },
             }, warnings + ["LEADER_NO_PUBLIC_REELS"]
-        if dropped:
-            allowed = {h.lower() for h in kept + unverified}
-            candidates = [
-                row for row in candidates if row["username"].lower() in allowed
-            ]
+        # Only handles with a clean, positive public-reel check may be shown
+        # as suggestions.  An exception/timeout is deliberately kept in the
+        # diagnostic ``unverified`` list so outages remain visible in logs,
+        # but it must not be presented to a user as a verified leader.
+        allowed = {h.lower() for h in kept}
+        candidates = [row for row in candidates if row["username"].lower() in allowed]
+        if not candidates:
+            return {
+                "candidates": [],
+                "analysis": {
+                    "suggestions": [],
+                    "limitations": [
+                        "No suggested influencer passed the public-reels check. "
+                        "Unverified handles were hidden; try again when the public profile check is available."
+                    ],
+                },
+            }, warnings + ["LEADER_NO_PUBLIC_REELS"]
         # Rank only from the search discovery pool — never invent usernames.
         selected = await self.llm.generate(
             "suggest",

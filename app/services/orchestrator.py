@@ -1351,6 +1351,31 @@ class EngineOrchestrator:
                     }
                 )
                 continue
+            # Never use the same owned source again just to force the package
+            # to three cards.  A previous source-id match is a hard duplicate
+            # even when the deterministic fallback title is phrased differently.
+            recent_source_ids = set()
+            for previous in exclude:
+                if not isinstance(previous, dict):
+                    continue
+                for citation in (previous.get("evidence") or []):
+                    if isinstance(citation, dict) and citation.get("source_id"):
+                        recent_source_ids.add(str(citation["source_id"]))
+                content = previous.get("content")
+                if isinstance(content, dict):
+                    for citation in (content.get("references") or []):
+                        if citation:
+                            recent_source_ids.add(str(citation))
+            fresh_lane_evidence = [
+                item
+                for item in lane_evidence
+                if str(item.get("id")) not in recent_source_ids
+            ]
+            if fresh_lane_evidence:
+                lane_evidence = fresh_lane_evidence
+            else:
+                blocked.append({"lane": lane, "reason": "duplicate_source_exhausted"})
+                continue
             fmt = (
                 lane_evidence[0].get("format")
                 if lane_evidence[0].get("format") in {"reel", "carousel", "static"}
@@ -1382,6 +1407,17 @@ class EngineOrchestrator:
                         error_type=type(exc).__name__,
                         error=str(exc)[:240],
                     )
+                    if isinstance(exc, AppError) and exc.code in {
+                        "DUPLICATE_CONTENT",
+                        "DUPLICATE_HOOKS",
+                    }:
+                        blocked.append(
+                            {
+                                "lane": lane,
+                                "reason": exc.code.lower(),
+                            }
+                        )
+                        continue
                     data = generator._fallback_idea(lane, fmt, objective, lane_evidence)
             data["category"] = lane
             idea = await generator.save(
@@ -1424,6 +1460,18 @@ class EngineOrchestrator:
                 )
                 if previous is not None:
                     have = {c.get("lane") for c in cards if isinstance(c, dict)}
+                    recent_source_ids = set()
+                    for previous_card in exclude:
+                        if not isinstance(previous_card, dict):
+                            continue
+                        for citation in (previous_card.get("evidence") or []):
+                            if isinstance(citation, dict) and citation.get("source_id"):
+                                recent_source_ids.add(str(citation["source_id"]))
+                        previous_content = previous_card.get("content")
+                        if isinstance(previous_content, dict):
+                            for citation in previous_content.get("references") or []:
+                                if citation:
+                                    recent_source_ids.add(str(citation))
                     for card in (previous.package or {}).get("cards") or []:
                         lane = card.get("lane") if isinstance(card, dict) else None
                         card_platform = (
@@ -1436,6 +1484,21 @@ class EngineOrchestrator:
                             and lane not in have
                             and card_platform == platform
                         ):
+                            card_sources = {
+                                str(citation.get("source_id"))
+                                for citation in (card.get("evidence") or [])
+                                if isinstance(citation, dict) and citation.get("source_id")
+                            }
+                            card_content = card.get("content") or card
+                            if card_sources.intersection(recent_source_ids):
+                                continue
+                            from app.services.engine_policy import freshness
+
+                            if not freshness(
+                                card_content,
+                                [{"id": str(i), "data": row} for i, row in enumerate(exclude)],
+                            )["eligible"]:
+                                continue
                             cards.append(
                                 {
                                     **card,

@@ -25,6 +25,7 @@ from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from difflib import SequenceMatcher
 
+import structlog
 from sqlalchemy import event as _sa_event
 from sqlalchemy import select
 from sqlalchemy.orm import Session as _SyncSession
@@ -1800,13 +1801,27 @@ async def build_candidate_pool(
                         stored_embeddings=stored_embeddings,
                     )
 
-        batch = await asyncio.gather(
-            *[
-                _semantic_batch_item(index, candidate)
-                for index, candidate in enumerate(raw[:12])
-            ],
-            return_exceptions=True,
-        )
+        batch_tasks = [
+            _semantic_batch_item(index, candidate)
+            for index, candidate in enumerate(raw[:12])
+        ]
+        try:
+            batch = await asyncio.wait_for(
+                asyncio.gather(*batch_tasks, return_exceptions=True),
+                timeout=35,
+            )
+        except TimeoutError:
+            # Semantic freshness is an accelerator, never a reason to hold
+            # the Daily 3 job for several provider/DB timeouts.  Cancel the
+            # remaining embedding calls and continue with the labelled lexical
+            # gate for this run.
+            structlog.get_logger().warning(
+                "candidate_pool_semantic_timeout",
+                user_id=user_id,
+                attempted=min(len(batch_tasks), 12),
+                timeout_seconds=35,
+            )
+            batch = []
         for item_result in batch:
             if isinstance(item_result, Exception):
                 continue

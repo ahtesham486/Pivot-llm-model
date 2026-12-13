@@ -986,6 +986,36 @@ class GenerationService:
         if prior and prior.data.get("candidates"):
             return prior.data["candidates"], list((prior.data or {}).get("rejected") or [])
         candidates, rejected = [], []
+        prior_rows = [{"id": str(i), "data": row} for i, row in enumerate(exclude)]
+
+        def _evidence_ids(value):
+            """Return source IDs already used by a previous idea/candidate."""
+            if not isinstance(value, dict):
+                return set()
+            found = set()
+            for key in ("evidence", "references"):
+                for item in value.get(key) or []:
+                    if isinstance(item, dict):
+                        source_id = item.get("source_id") or item.get("id")
+                        if source_id:
+                            found.add(str(source_id))
+                    elif item:
+                        found.add(str(item))
+            content = value.get("content")
+            if isinstance(content, dict):
+                found.update(_evidence_ids(content))
+            return found
+
+        prior_source_ids = set()
+        for previous in prior_rows:
+            prior_source_ids.update(_evidence_ids(previous.get("data")))
+
+        def _reused(candidate):
+            source_ids = _evidence_ids(candidate)
+            if source_ids and source_ids.intersection(prior_source_ids):
+                return True
+            return not freshness(candidate, prior_rows)["eligible"]
+
         try:
             result = await self.llm.generate(
                 "engine_candidates",
@@ -1062,10 +1092,13 @@ class GenerationService:
                         {"index": index, "reason": f"ungrounded:{exc.code.lower()}"}
                     )
                     continue
-                if not freshness(
-                    candidate, [{"id": str(i), "data": row} for i, row in enumerate(exclude)]
-                )["eligible"]:
-                    rejected.append({"index": index, "reason": "recent_content_too_similar"})
+                if _reused(candidate):
+                    reason = (
+                        "same_evidence_source_reused"
+                        if _evidence_ids(candidate).intersection(prior_source_ids)
+                        else "recent_content_too_similar"
+                    )
+                    rejected.append({"index": index, "reason": reason})
                     continue
                 fit = format_scores(
                     {k: v for k, v in item.fits.items() if k != "story"},
@@ -1152,24 +1185,33 @@ class GenerationService:
                     {"reel": "strong", "carousel": "acceptable", "static": "weak"},
                     {"grow": "followers", "engage": "comments", "both": "reach"}[objective],
                 )
-                candidates.append(
-                    {
-                        "index": index,
-                        "lane": lane,
-                        "platform": platform,
-                        "evidence_origin": LANE_EVIDENCE_ORIGIN.get(lane, lane),
-                        "format": fmt
-                        if fmt in {s["format"] for s in fit["scores"]}
-                        else fit["winner"],
-                        "format_decision": fit,
-                        "selection_score": 55 - index,
-                        "ranking_basis": "deterministic_evidence_fallback",
-                        "title": title,
-                        "angle": f"Build a practical {fmt} from this {lane} observation",
-                        "category": lane,
-                        "evidence": [{"source_id": item["id"]}],
-                    }
-                )
+                fallback = {
+                    "index": index,
+                    "lane": lane,
+                    "platform": platform,
+                    "evidence_origin": LANE_EVIDENCE_ORIGIN.get(lane, lane),
+                    "format": fmt
+                    if fmt in {s["format"] for s in fit["scores"]}
+                    else fit["winner"],
+                    "format_decision": fit,
+                    "selection_score": 55 - index,
+                    "ranking_basis": "deterministic_evidence_fallback",
+                    "title": title,
+                    "angle": f"Build a practical {fmt} from this {lane} observation",
+                    "category": lane,
+                    "evidence": [{"source_id": item["id"]}],
+                }
+                if _reused(fallback):
+                    rejected.append(
+                        {
+                            "index": index,
+                            "reason": "same_evidence_source_reused"
+                            if item["id"] in prior_source_ids
+                            else "recent_content_too_similar",
+                        }
+                    )
+                    continue
+                candidates.append(fallback)
                 rejected.append(
                     {"index": index, "reason": f"llm_fallback:{error_code.lower()}"}
                 )
