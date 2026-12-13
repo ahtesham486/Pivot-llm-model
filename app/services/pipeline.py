@@ -34,7 +34,6 @@ from app.services.leaders import select_leader_handles, selected_leaders
 from app.services.llm import LLMClient
 from app.services.metrics import metrics, profile_metrics
 
-
 # One public-reel existence check may take this long per handle. A single
 # metadata-only reel fetch (limit=1, no transcript) took ~10-30 s live
 # (Dec 4, 2026: parallel checks resolved within ~33 s wall), so 40 s

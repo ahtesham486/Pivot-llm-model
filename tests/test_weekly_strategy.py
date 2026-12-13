@@ -5,6 +5,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import select
 
+from app.core.errors import AppError
 from app.models.engine import CreatorProfile, EngineEvent, IntelligenceBrief
 from app.models.entities import AuditRun, User, now
 from app.schemas.weekly import WeeklyStrategy, WeeklyStrategyInput
@@ -63,7 +64,22 @@ async def test_week_cache_ownership_and_daily_objective_freeze(harness, monkeypa
     headers, _ = await register(client)
     start = now().date() - timedelta(days=now().weekday())
     body = WeeklyStrategyInput(week_start=start, available_minutes=[30] * 5 + [0, 0], goal="grow")
-    model = AsyncMock(return_value=WeeklyStrategy.model_validate(fixture_strategy(start)))
+    # Only the weekly-strategy call gets a WeeklyStrategy. Daily 3 below
+    # calls generate() for other schemas (CandidateBatch, EngineIdea, ...);
+    # returning a WeeklyStrategy for those violates generate()'s typed
+    # contract (real generate validates against the requested schema) and
+    # crashed candidates() on result.lane. Report the model unavailable for
+    # non-weekly tasks instead, exercising Daily 3's deterministic fallback;
+    # weekly_model.await_count then counts weekly calls only, as asserted.
+    weekly_model = AsyncMock(
+        return_value=WeeklyStrategy.model_validate(fixture_strategy(start))
+    )
+
+    async def model(self, task, data, schema, *args, **kwargs):
+        if schema is WeeklyStrategy:
+            return await weekly_model(task, data, schema)
+        raise AppError("LLM_UNAVAILABLE", "Model unavailable in weekly test", 503)
+
     monkeypatch.setattr("app.services.llm.LLMClient.generate", model)
     async with factory() as db:
         user = await db.scalar(select(User))
@@ -73,7 +89,7 @@ async def test_week_cache_ownership_and_daily_objective_freeze(harness, monkeypa
         await db.commit()
         repeat = await generate_week(db, user.id, None, body)
         assert repeat == first
-        assert model.await_count == 1
+        assert weekly_model.await_count == 1
         guidance = await strategy_for_day(db, user.id, now().date())
         assert guidance["day"]["objective"] == "engage"
         assert first["format_quotas_enforced"] is False
@@ -100,7 +116,7 @@ async def test_week_cache_ownership_and_daily_objective_freeze(harness, monkeypa
         changed = fixture_strategy(start)
         for entry in changed["days"]:
             entry["objective"] = "grow"
-        model.return_value = WeeklyStrategy.model_validate(changed)
+        weekly_model.return_value = WeeklyStrategy.model_validate(changed)
         alternative = await generate_week(
             db, user.id, None, body.model_copy(update={"notes": "Alternative week"})
         )
@@ -108,7 +124,7 @@ async def test_week_cache_ownership_and_daily_objective_freeze(harness, monkeypa
             "strategy_id"
         ]
         await generate_week(db, user.id, None, body)
-        assert model.await_count == 2
+        assert weekly_model.await_count == 2
         assert (await strategy_for_day(db, user.id, now().date()))["strategy_id"] == first[
             "strategy_id"
         ]

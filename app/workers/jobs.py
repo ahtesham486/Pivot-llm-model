@@ -789,9 +789,215 @@ async def worker_startup(ctx):
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
+async def worker_shutdown(ctx):
+    # Release pooled resources so restarts/deploys do not strand sockets.
+    from app.db.session import engine
+    from app.services.apify import close_shared_apify_client
+    from app.services.http_pool import close_http_client
+
+    await close_http_client()
+    await close_shared_apify_client()
+    await engine.dispose()
+
+
+async def housekeeping(ctx):
+    """Daily bounded-growth pruning (caches, tokens, idempotency, LLM logs)."""
+    from datetime import timedelta
+
+    from sqlalchemy import delete
+
+    from app.core.config import get_settings
+    from app.models.engine import EngineRequest
+    from app.models.entities import LLMCall, RefreshToken, ScrapeCache
+    from app.services.llm_cache import prune_expired
+
+    s = get_settings()
+    async with Session() as db:
+        result = await prune_expired(db)
+        for model, cutoff in (
+            (RefreshToken, now()),
+            (ScrapeCache, now()),
+            (EngineRequest, now() - timedelta(days=7)),
+            (LLMCall, now() - timedelta(days=s.llm_call_retention_days)),
+        ):
+            col = model.expires_at if hasattr(model, "expires_at") else model.created_at
+            r = await db.execute(delete(model).where(col <= cutoff))
+            result[model.__tablename__] = r.rowcount or 0
+        await db.commit()
+    structlog.get_logger().info("housekeeping_done", **result)
+    return result
+
+
+async def _completion_for_each_user(fn, *, limit=1000):
+    """Bounded per-user completion cron helper; one bad user never blocks rest."""
+    from app.models.entities import User
+
+    done = 0
+    async with Session() as db:
+        user_ids = list((await db.scalars(select(User.id).limit(limit))).all())
+    for user_id in user_ids:
+        try:
+            async with Session() as db:
+                await fn(db, user_id)
+                await db.commit()
+            done += 1
+        except Exception:
+            structlog.get_logger().warning("completion_cron_user_failed", user_id=user_id)
+    return {"users_processed": done, "users_total": len(user_ids)}
+
+
+async def completion_monthly_rotation(ctx):
+    """F043: monthly leader rotation (service itself gates on 30-day cadence)."""
+    from app.services.completion_leaders import run_monthly_rotation
+
+    async with Session() as db:
+        result = await run_monthly_rotation(db, actor="cron")
+        await db.commit()
+    return result
+
+
+async def completion_scheduled_reports(ctx):
+    """F124/F125: issue due weekly/monthly reports per user (idempotent)."""
+    from app.services.completion_reports import CompletionReportsService
+
+    return await _completion_for_each_user(
+        lambda db, uid: CompletionReportsService(db, uid).run_scheduled_reports()
+    )
+
+
+async def completion_dna_snapshots(ctx):
+    """F032: monthly Creative DNA snapshot per user (idempotent per month)."""
+    from app.services.completion_media import run_due_dna_snapshot
+
+    return await _completion_for_each_user(run_due_dna_snapshot)
+
+
+async def completion_spike_proposals(ctx):
+    """F034: viral-spike Reignite proposals (consent-gated, never auto-send)."""
+    from app.services.completion_audience import run_spike_proposal_job
+
+    return await _completion_for_each_user(run_spike_proposal_job)
+
+
+async def completion_audience_sweep(ctx):
+    """F075: expire stale audience requests."""
+    from app.services.completion_audience import sweep_expired_requests
+
+    return await _completion_for_each_user(sweep_expired_requests)
+
+
+# --- Pivot v4 slice B: F044/F069/F077/F144 worker execution -----------------
+# Bounded batches with rotating cursors; short claim locks only, never held
+# during external/LLM calls (see app/services/v4_workers.py). Apify off is
+# an explicit unavailable outcome in the service, never a scrape fallback.
+
+
+async def completion_fingerprint_refresh(ctx):
+    """F044: auto-refresh due niche fingerprint/tone profiles (bounded)."""
+    from app.services.v4_workers import run_fingerprint_refresh_batch
+
+    return await run_fingerprint_refresh_batch(Session, ctx["redis"])
+
+
+async def completion_own_comment_collection(ctx):
+    """F069: execute scheduled own-post comment collection (bounded)."""
+    from app.services.v4_workers import run_own_comment_collection_batch
+
+    return await run_own_comment_collection_batch(Session, ctx["redis"])
+
+
+async def completion_external_comment_collection(ctx):
+    """F077: execute queued leader/trend comment evidence plans (bounded)."""
+    from app.services.v4_workers import run_external_comment_collection_batch
+
+    return await run_external_comment_collection_batch(Session, ctx["redis"])
+
+
+async def completion_profile_analysis_queue(ctx):
+    """F144: execute queued user-initiated profile analyses (bounded)."""
+    from app.services.v4_workers import run_profile_analysis_batch
+
+    return await run_profile_analysis_batch(Session, ctx["redis"])
+
+
+async def v4_refresh_fingerprint(ctx, user_id):
+    from app.services.v4_workers import refresh_fingerprint_for_user
+
+    async with Session() as db:
+        return await refresh_fingerprint_for_user(db, ctx["redis"], user_id)
+
+
+async def v4_collect_own_comments(ctx, user_id):
+    from app.services.v4_workers import collect_own_comments_for_user
+
+    async with Session() as db:
+        return await collect_own_comments_for_user(db, ctx["redis"], user_id)
+
+
+async def v4_collect_external_comments(ctx, user_id):
+    from app.services.v4_workers import collect_external_comments_for_user
+
+    async with Session() as db:
+        return await collect_external_comments_for_user(db, ctx["redis"], user_id)
+
+
+async def v4_execute_profile_analysis(ctx, user_id, analysis_id):
+    from app.services.v4_workers import execute_profile_analysis
+
+    async with Session() as db:
+        return await execute_profile_analysis(db, ctx["redis"], user_id, analysis_id)
+
+
+async def completion_embeddings_backfill(ctx):
+    """F039/F101: daily bounded tenant-scoped embedding backfill (key-gated)."""
+    from app.services.embeddings import backfill_embeddings
+    from app.services.llm import LLMClient
+
+    async def _one(db, uid):
+        return await backfill_embeddings(db, LLMClient(db, uid), user_id=uid, limit=50)
+
+    return await _completion_for_each_user(_one)
+
+
+async def completion_trend_recalibration(ctx):
+    """F085: weekly trend-index recalibration from stored outcomes."""
+    from app.services.v4_data import recalibrate_all_trend_indices
+
+    async with Session() as db:
+        result = await recalibrate_all_trend_indices(db)
+        await db.commit()
+    return result
+
+
+async def completion_cohort_priors(ctx):
+    """F119: weekly cohort-prior computation (consent + min-size gated)."""
+    from app.services.v4_data import compute_cohort_prior
+
+    results = {}
+    async with Session() as db:
+        for platform in ("instagram", "tiktok", "youtube", "facebook", "x"):
+            try:
+                results[platform] = await compute_cohort_prior(
+                    db, platform=platform, actor="cron"
+                )
+            except Exception:
+                results[platform] = {"available": False, "reason": "compute_failed"}
+        await db.commit()
+    return results
+
+
 class WorkerSettings:
     on_startup = worker_startup
-    functions = [run_step, process_publish, refresh_post_metrics]
+    on_shutdown = worker_shutdown
+    functions = [
+        run_step,
+        process_publish,
+        refresh_post_metrics,
+        v4_refresh_fingerprint,
+        v4_collect_own_comments,
+        v4_collect_external_comments,
+        v4_execute_profile_analysis,
+    ]
     cron_jobs = [
         cron(recover_jobs, second={0, 30}, run_at_startup=True),
         cron(refresh_instagram_tokens, hour=3, minute=0),
@@ -801,6 +1007,21 @@ class WorkerSettings:
         cron(dispatch_metric_refreshes, minute=set(range(0, 60, 10)), second=20),
         cron(dispatch_instagram_discovery, minute=set(range(0, 60, 15)), second=25),
         cron(dispatch_creator_identity, minute=set(range(0, 60, 15)), second=35),
+        cron(housekeeping, hour=4, minute=0),
+        cron(completion_monthly_rotation, day=1, hour=4, minute=15),
+        cron(completion_scheduled_reports, hour=5, minute=0),
+        cron(completion_dna_snapshots, day=1, hour=5, minute=30),
+        cron(completion_spike_proposals, hour=6, minute=0),
+        cron(completion_audience_sweep, weekday=0, hour=6, minute=30),
+        # v4 slice B (F044 daily due-check; F069/F077 6-hourly bounded
+        # collection; F144 5-minutely queue drain for user-initiated work).
+        cron(completion_fingerprint_refresh, hour=4, minute=45),
+        cron(completion_own_comment_collection, hour={0, 6, 12, 18}, minute=50),
+        cron(completion_external_comment_collection, hour={1, 7, 13, 19}, minute=50),
+        cron(completion_profile_analysis_queue, minute=set(range(0, 60, 5)), second=40),
+        cron(completion_embeddings_backfill, hour=2, minute=40),
+        cron(completion_trend_recalibration, weekday=1, hour=6, minute=45),
+        cron(completion_cohort_priors, weekday=2, hour=6, minute=50),
     ]
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
     max_jobs = 8

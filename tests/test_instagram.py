@@ -13,7 +13,22 @@ from app.services.instagram import InstagramService
 
 
 @respx.mock
-async def test_exchange_and_professional_profile():
+async def test_exchange_and_professional_profile(monkeypatch):
+    # respx mocks the transport, so proxy env is irrelevant here — but a
+    # NO_PROXY containing bare IPv6 entries (this VM: "::1", "fd8b:...::1")
+    # makes httpx 0.29 raise InvalidURL while *constructing* AsyncClient,
+    # before any mock is reached. Isolate the test from host proxy config.
+    for name in (
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+    ):
+        monkeypatch.delenv(name, raising=False)
     respx.post("https://api.instagram.com/oauth/access_token").mock(
         return_value=httpx.Response(200, json={"access_token": "short"})
     )

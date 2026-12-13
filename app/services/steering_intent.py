@@ -8,9 +8,10 @@ from app.services.engine_policy import CHIPS
 def steering_clarification(body):
     if body.chips or body.clarification:
         return None
-    # Creator already chose target fields in the rewrite UI — do not abstain.
-    if body.fields and (body.instruction.strip() or body.voice_transcript.strip()):
-        return None
+    # Choosing target fields names *what* to change, not *how*: "CTA change
+    # kro" with fields=["cta"] still has no concrete direction, so it must
+    # abstain and offer the CTA chips (F005) instead of spending a model
+    # regeneration on a guess. Concrete directions pass below.
     instruction = " ".join((body.instruction + " " + body.voice_transcript).lower().split())
     words = re.findall(r"\w+", instruction)
     explicit_directions = {

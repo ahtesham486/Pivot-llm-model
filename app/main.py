@@ -18,6 +18,14 @@ from app.api.audience import router as audience_router
 from app.api.audits import router as audits_router
 from app.api.auth import router as auth_router
 from app.api.commercial import router as commercial_router
+from app.api.completion_audience import router as completion_audience_router
+from app.api.completion_brands import router as completion_brands_router
+from app.api.completion_engine import router as completion_engine_router
+from app.api.completion_leaders import admin_router as completion_leaders_admin_router
+from app.api.completion_leaders import router as completion_leaders_router
+from app.api.completion_media import router as completion_media_router
+from app.api.completion_platforms import router as completion_platforms_router
+from app.api.completion_reports import router as completion_reports_router
 from app.api.creator import router as creator_router
 from app.api.engine import router as engine_router
 from app.api.foundations import admin_router as foundation_admin_router
@@ -28,14 +36,23 @@ from app.api.instagram import router as instagram_router
 from app.api.memory import router as memory_router
 from app.api.performance import admin_router as performance_admin_router
 from app.api.performance import router as performance_router
+from app.api.platform import admin_router as platform_admin_router
+from app.api.platform import billing_router, platform_router
 from app.api.publishing import router as publishing_router
 from app.api.strategy import router as strategy_router
 from app.api.understanding import router as understanding_router
+from app.api.v4_data import admin_router as v4_data_admin_router
+from app.api.v4_data import router as v4_data_router
+from app.api.v4_marketplace import router as v4_marketplace_router
+from app.api.v4_media import router as v4_media_router
+from app.api.v4_workers import admin_router as v4_workers_admin_router
+from app.api.v4_workers import router as v4_workers_router
 from app.core.body_limits import RequestBodyLimits
 from app.core.config import get_settings
-from app.core.debug_logging import APIDebugLogging, emit, initial_path, log_path
+from app.core.debug_logging import APIAccessLogging, APIDebugLogging, emit, initial_path, log_path
 from app.core.errors import AppError
 from app.db.session import Session, engine
+from app.models import completion as _completion_models  # noqa: F401
 from app.schemas.responses import ErrorResponse, HealthResponse
 from app.services import foundation_events as _foundation_events  # noqa: F401
 
@@ -50,9 +67,18 @@ structlog.configure(
 @asynccontextmanager
 async def lifespan(app):
     app.state.redis = await create_pool(RedisSettings.from_dsn(s.redis_url))
-    yield
-    await app.state.redis.aclose()
-    await engine.dispose()
+    try:
+        yield
+    finally:
+        from app.services.apify import close_shared_apify_client
+        from app.services.http_pool import close_http_client
+
+        await close_http_client()
+        await close_shared_apify_client()
+        try:
+            await app.state.redis.aclose()
+        finally:
+            await engine.dispose()
 
 
 app = FastAPI(
@@ -96,6 +122,7 @@ async def request_id(request: Request, call_next):
 
 
 app.add_middleware(APIDebugLogging)
+app.add_middleware(APIAccessLogging)
 
 
 @app.exception_handler(AppError)
@@ -211,3 +238,28 @@ app.include_router(strategy_router, prefix="/api/v1")
 app.include_router(publishing_router, prefix="/api/v1")
 app.include_router(performance_router, prefix="/api/v1")
 app.include_router(performance_admin_router, prefix="/api/v1")
+app.include_router(platform_admin_router, prefix="/api/v1")
+app.include_router(billing_router, prefix="/api/v1")
+app.include_router(platform_router, prefix="/api/v1")
+# 144-feature completion round (v3): additive routers, existing routes untouched.
+for _completion_router in (
+    completion_engine_router,
+    completion_reports_router,
+    completion_audience_router,
+    completion_media_router,
+    completion_leaders_router,
+    completion_leaders_admin_router,
+    completion_brands_router,
+    completion_platforms_router,
+):
+    app.include_router(_completion_router, prefix="/api/v1")
+# v4 completion round: Daily3 wiring, workers, media, marketplace, data.
+for _v4_router in (
+    v4_workers_router,
+    v4_workers_admin_router,
+    v4_media_router,
+    v4_marketplace_router,
+    v4_data_router,
+    v4_data_admin_router,
+):
+    app.include_router(_v4_router, prefix="/api/v1")

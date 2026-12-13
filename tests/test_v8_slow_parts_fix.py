@@ -33,8 +33,6 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-import pytest
-
 from app.core.errors import ScrapeError
 from app.schemas.audit import Analysis, InfluencerSuggestions
 from app.services.llm import LLMClient

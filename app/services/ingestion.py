@@ -938,7 +938,6 @@ class IngestionService:
         # which reel shortcodes the single Apify call must cover. The
         # per-post helper re-checks everything in its own session, so
         # this is only a shortcut for the transcript fetch.
-        from app.services.understanding import admission
 
         todo = []
         codes = []
@@ -1006,7 +1005,15 @@ class IngestionService:
                     return {"post_id": str(row.id), "status": "failed", "error": code}
                 return {**out, "post_id": str(out.get("post_id", row.id))}
 
-        outcomes = await asyncio.gather(*[_one(row) for row in todo]) if todo else []
+        # Bounded fan-out: unbounded per-post sessions exhausted the DB pool
+        # on large batches (multi-day slowdown contributor).
+        _sem = asyncio.Semaphore(4)
+
+        async def _bounded(row):
+            async with _sem:
+                return await _one(row)
+
+        outcomes = await asyncio.gather(*[_bounded(row) for row in todo]) if todo else []
         results.extend(outcomes)
         failed = [entry for entry in outcomes if entry.get("status") == "failed"]
         if todo and len(failed) == len(outcomes):

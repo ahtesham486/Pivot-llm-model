@@ -82,9 +82,9 @@ def secret_key(key):
     return key in SENSITIVE or key.endswith(("_token", "_secret", "_password", "_api_key", "_cookies"))
 
 
-def emit(event, body=_MISSING, **fields):
+def emit(event, body=_MISSING, *, force=False, **fields):
     """Full JSON in numbered chunks: no silent response truncation in Docker logs."""
-    if not enabled():
+    if not force and not enabled():
         return
     try:
         logger = structlog.get_logger()
@@ -105,6 +105,67 @@ def emit(event, body=_MISSING, **fields):
 
 def log_path(path):
     return re.sub(r"(/(?:auth/session|instagram/data-deletion/status)/)[^/]+", r"\1[REDACTED]", path)
+
+
+class APIAccessLogging:
+    """Metadata-only access log for every API request.
+
+    This is deliberately separate from ``APIDebugLogging``.  Access logs are
+    safe to keep enabled in production (method/path/status/duration/request
+    id only), while debug payload capture remains explicit and opt-in.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope["type"] != "http"
+            or not get_settings().api_access_logging
+            or not scope.get("path", "").startswith("/api/v1/")
+        ):
+            return await self.app(scope, receive, send)
+
+        state = scope.setdefault("state", {})
+        request_id = state.setdefault("request_id", str(uuid4()))
+        path = log_path(scope["path"])
+        started = perf_counter()
+        status = None
+        response_bytes = 0
+
+        async def send_logged(message):
+            nonlocal status, response_bytes
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body":
+                response_bytes += len(message.get("body", b""))
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                emit(
+                    "api_access_completed",
+                    force=True,
+                    request_id=request_id,
+                    method=scope["method"],
+                    path=path,
+                    status_code=status,
+                    duration_ms=round((perf_counter() - started) * 1000, 2),
+                    response_bytes=response_bytes,
+                )
+
+        try:
+            await self.app(scope, receive, send_logged)
+        except Exception as exc:
+            emit(
+                "api_access_exception",
+                force=True,
+                request_id=request_id,
+                method=scope["method"],
+                path=path,
+                status_code=status or 500,
+                duration_ms=round((perf_counter() - started) * 1000, 2),
+                error_type=type(exc).__name__,
+            )
+            raise
 
 
 class APIDebugLogging:

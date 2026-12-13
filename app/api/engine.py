@@ -254,7 +254,23 @@ async def engine_job(request, db, user_id, action, context, key):
         )
         return {"job_id": run.id, "status": run.status}
 
-    result = await mutation(request, db, user_id, f"job:{action}", key, context, create)
+    operation = f"job:{action}"
+    if action == "daily3":
+        # Scope the idempotency record to the creator-local day. Previously a
+        # stable client Idempotency-Key replayed day 1's completed job forever,
+        # so Daily 3 silently never generated again on subsequent days.
+        from zoneinfo import ZoneInfo
+
+        from app.models.engine import CreatorProfile
+        from app.models.entities import now as _now
+
+        profile = await db.scalar(
+            select(CreatorProfile).where(CreatorProfile.user_id == user_id)
+        )
+        zone = ZoneInfo(profile.timezone if profile else "Europe/London")
+        platform = str(context.get("platform") or "instagram").lower()
+        operation = f"job:daily3:{_now().astimezone(zone).date()}:{platform}"
+    result = await mutation(request, db, user_id, operation, key, context, create)
     from app.models.entities import AuditRun
 
     run = await db.get(AuditRun, result["job_id"])
@@ -514,8 +530,8 @@ def _job_progress(row):
 
 async def workspace_snapshot(user_id: str, db) -> dict:
     """Single lightweight board used by SSE and polling (avoids multi-endpoint storms)."""
-    from app.models.entities import AuditRun
     from app.models.engine import DailySet
+    from app.models.entities import AuditRun
 
     class _User:
         id = user_id
@@ -1065,8 +1081,13 @@ async def draft_result(review_id: str, user: CurrentUser, db: DB):
 
 
 @router.post("/daily3/generate", status_code=202, response_model=JobAccepted)
-async def daily_generate(user: CurrentUser, db: DB, request: Request, key: Key):
-    return await engine_job(request, db, user.id, "daily3", {}, key)
+async def daily_generate(
+    user: CurrentUser, db: DB, request: Request, key: Key, platform: str = "instagram"
+):
+    # F049: per-platform Daily 3; platform threaded into job context/input.
+    return await engine_job(
+        request, db, user.id, "daily3", {"platform": platform, "input": {"platform": platform}}, key
+    )
 
 
 @router.get("/daily3", response_model=DailySetView, response_model_exclude_unset=True)

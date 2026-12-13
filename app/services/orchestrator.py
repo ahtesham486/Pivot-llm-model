@@ -553,7 +553,134 @@ class EngineOrchestrator:
         await self.db.flush()
         return {"review_id": row.id, "assessment": row.data, "assigned_version": source.number}
 
-    async def daily(self):
+    def _resolve_daily_platform(self, platform=None):
+        """F049: Daily3 platform from arg/context, default instagram."""
+        raw = (
+            platform
+            or self.context.get("platform")
+            or (self.context.get("input") or {}).get("platform")
+            or "instagram"
+        )
+        platform = str(raw).lower()
+        from app.services.completion_platforms import PLATFORMS
+
+        if platform not in PLATFORMS:
+            raise AppError(
+                "PLATFORM_UNKNOWN",
+                f"Unknown platform: {platform}",
+                422,
+                known=sorted(PLATFORMS),
+            )
+        return platform
+
+    async def _candidate_pool_gate(self, evidence, platform, llm):
+        """F027: consume the top-10 freshness-gated pool + joint selection.
+
+        Pool-ranked evidence is ordered first and pool-rejected evidence
+        is dropped, per lane. Fallback is explicit and never empties a
+        lane that had evidence: if the pool is unavailable, or a lane's
+        pool is empty, or pool ids do not intersect the lane evidence
+        (e.g. reel-derived items outside the pool universe), the
+        existing evidence path is kept for that lane and labelled.
+        """
+        from app.services import completion_engine as ce
+
+        try:
+            pool_result = await ce.build_candidate_pool(
+                self.db,
+                self.user_id,
+                limit_per_lane=10,
+                platform=platform,
+                llm=llm,
+                persist=False,
+            )
+        except Exception:
+            return evidence, {
+                "feature": "F027",
+                "available": False,
+                "consumed": False,
+                "platform": platform,
+                "reason": "candidate_pool_unavailable_fallback_existing_path",
+                "pool_sizes": {},
+                "joint_selection": [],
+                "fallback_lanes": list(evidence),
+            }
+        rejected_ids = {}
+        for row in pool_result.get("rejected") or []:
+            rejected_ids.setdefault(row.get("lane"), set()).add(row.get("id"))
+        gated, fallback_lanes = {}, []
+        for lane, items in evidence.items():
+            entries = (pool_result.get("pool") or {}).get(lane) or []
+            if not items or not entries:
+                gated[lane] = items
+                if items:
+                    fallback_lanes.append(lane)
+                continue
+            by_id = {item.get("id"): item for item in items}
+            pool_ids = [entry.get("id") for entry in entries]
+            ordered = [by_id[pid] for pid in pool_ids if pid in by_id]
+            rest = [
+                item
+                for item in items
+                if item.get("id") not in pool_ids
+                and item.get("id") not in rejected_ids.get(lane, set())
+            ]
+            if ordered or rest:
+                gated[lane] = ordered + rest
+            else:
+                gated[lane] = items
+                fallback_lanes.append(lane)
+        summary = {
+            "feature": "F027",
+            "available": True,
+            "consumed": True,
+            "platform": platform,
+            "limit_per_lane": pool_result.get("limit_per_lane", 10),
+            "pool_sizes": pool_result.get("pool_sizes") or {},
+            "joint_selection": [
+                {
+                    "lane": entry.get("lane"),
+                    "id": entry.get("id"),
+                    "lane_rank": entry.get("lane_rank"),
+                    "rank_score": entry.get("rank_score"),
+                    "joint_adjusted_score": entry.get("joint_adjusted_score"),
+                    "origin": entry.get("origin"),
+                }
+                for entry in pool_result.get("joint_selection") or []
+            ],
+            "blocked_lanes": pool_result.get("blocked_lanes") or [],
+            "rejected_count": len(pool_result.get("rejected") or []),
+            "fallback_lanes": fallback_lanes,
+        }
+        return gated, summary
+
+    @staticmethod
+    def _apply_joint_selection(pools, candidate_pool_summary):
+        """Boost candidates citing the F027 joint-selected evidence."""
+        joint = {
+            entry.get("lane"): entry.get("id")
+            for entry in (candidate_pool_summary or {}).get("joint_selection") or []
+        }
+        if not joint:
+            return
+        for lane, pool in pools.items():
+            joint_id = joint.get(lane)
+            if not joint_id:
+                continue
+            for candidate in pool:
+                cited = {
+                    citation.get("source_id")
+                    for citation in candidate.get("evidence") or []
+                    if isinstance(citation, dict)
+                }
+                if joint_id in cited:
+                    candidate["selection_score"] = candidate.get("selection_score", 0) + 5
+                    candidate["candidate_pool_joint_selected"] = True
+                    candidate["ranking_basis"] = (
+                        str(candidate.get("ranking_basis") or "") + "+f027_joint_selection"
+                    )
+
+    async def daily(self, platform=None):
         # Soft 60 s budget for LLM work (see the generate rounds below):
         # a sequential Daily 3 took 80-110 s even on first-try success.
         started = monotonic()
@@ -562,21 +689,46 @@ class EngineOrchestrator:
         )
         zone = ZoneInfo(profile.timezone if profile else "Europe/London")
         day = now().astimezone(zone).date()
-        if self.context.get("delivery_day") and self.context["delivery_day"] != str(day):
-            return {"status": "delivery_expired", "cards": [], "day": self.context["delivery_day"]}
+        # A delivery job queued before local midnight but executed after it
+        # used to return an empty "delivery_expired" pack and burn the day.
+        # Generate for the current local day instead.
+        platform = self._resolve_daily_platform(platform)
         if profile and (
             profile.data.get("paused")
             or (profile.data.get("holiday_until") and str(day) <= profile.data["holiday_until"])
         ):
-            return {"status": "paused", "cards": []}
-        account = await PlannerService(self.db, self.user_id).account()
-        prior = await self.db.scalar(
-            select(DailySet).where(
-                DailySet.user_id == self.user_id,
-                DailySet.account_id == account.id,
-                DailySet.provider_user_id == account.ig_user_id,
-                DailySet.day == day,
+            return {"status": "paused", "cards": [], "platform": platform}
+        try:
+            account = await PlannerService(self.db, self.user_id).account()
+        except AppError:
+            if platform == "instagram":
+                raise
+            account = None  # non-Instagram Daily3 needs no Instagram account
+        account_key = (
+            account.id
+            if account and platform == "instagram"
+            else f"{account.id}:{platform}"
+            if account
+            else f"{platform}:{self.user_id}"
+        )
+        provider_user_id = account.ig_user_id if account else f"{platform}:default"
+        if platform != "instagram":
+            from app.services.completion_platforms import get_daily3_package
+
+            prior_package = await get_daily3_package(self.db, self.user_id, platform, str(day))
+            if prior_package and (prior_package.get("package") or {}).get("cards"):
+                return prior_package["package"]
+        prior = (
+            await self.db.scalar(
+                select(DailySet).where(
+                    DailySet.user_id == self.user_id,
+                    DailySet.account_id == account.id,
+                    DailySet.provider_user_id == account.ig_user_id,
+                    DailySet.day == day,
+                )
             )
+            if platform == "instagram" and account
+            else None
         )
         if prior:
             if prior.data.get("provider_user_id") != account.ig_user_id:
@@ -591,15 +743,29 @@ class EngineOrchestrator:
             if not missing or len(existing_cards) >= 3:
                 return prior.data
             # Top up missing lanes onto today's pack instead of replacing it.
-            generator = GenerationService(self.db, self.user_id, self.run.id)
+            generator = GenerationService(self.db, self.user_id, self.run.id, platform=platform)
             brief = await self.db.get(IntelligenceBrief, prior.brief_id)
             if brief is None:
                 raise AppError("BRIEF_EXPIRED", "Today's brief is missing; wait for the next day", 409)
             evidence = dict((brief.data or {}).get("evidence") or {})
             objective = (brief.data or {}).get("objective") or "both"
+            # F091: refilling a lane creates a new brief version; the
+            # frozen brief row is never mutated in place.
+            updates = {}
             for lane in missing:
                 if not evidence.get(lane):
-                    evidence[lane] = await generator.evidence(lane)
+                    fresh = await generator.evidence(lane, platform=platform)
+                    if fresh:
+                        updates[lane] = fresh
+            if updates:
+                from app.services import completion_engine as _ce
+
+                brief = await _ce.create_brief_version(
+                    self.db, self.user_id, brief.id, updates, commit=False
+                )
+                prior.brief_id = brief.id
+                evidence = dict((brief.data or {}).get("evidence") or {})
+                await self.db.commit()
             await self._report(25, "evidence_ready")
             blocked = list((prior.data or {}).get("blocked_lanes") or [])
             blocked = [b for b in blocked if isinstance(b, dict) and b.get("lane") not in missing]
@@ -619,7 +785,7 @@ class EngineOrchestrator:
                     )
                     continue
                 pool, _rejected = await generator.candidates(
-                    lane, objective, lane_evidence, exclude, brief
+                    lane, objective, lane_evidence, exclude, brief, platform=platform
                 )
                 if not pool:
                     blocked.append({"lane": lane, "reason": "freshness_or_format_exhausted"})
@@ -648,6 +814,7 @@ class EngineOrchestrator:
                             frozen_evidence=lane_evidence,
                             concept=candidate if attempt == 0 else None,
                             instruction=extra.strip(),
+                            platform=platform,
                         )
                         break
                     except AppError as exc:
@@ -660,6 +827,9 @@ class EngineOrchestrator:
                             "CONCEPT_CHANGED",
                             "SOURCE_MISMATCH",
                             "LLM_UNAVAILABLE",
+                            "DUPLICATE_CONTENT",
+                            "DUPLICATE_HOOKS",
+                            "SOURCE_UNAVAILABLE",
                         }:
                             raise
                         continue
@@ -688,97 +858,182 @@ class EngineOrchestrator:
                     }
                 )
                 await self._report(50 + round(25 * len(cards) / 3), "card_saved")
+            from app.services import completion_engine as _ce
+
+            await _ce.attach_predicted_ranges(self.db, self.user_id, cards, platform=platform)
             result = {
                 **(prior.data or {}),
                 "cards": cards,
                 "blocked_lanes": blocked,
                 "complete": len(cards) >= 3,
                 "status": "ready",
+                "platform": platform,
+                "brief_id": brief.id,
+                "brief_version": (brief.data or {}).get("brief_version", 1),
             }
             prior.data = result
             await self.db.commit()
             return result
 
-        from app.models.engine import Capability
+        if platform == "instagram":
+            from app.models.engine import Capability
 
-        media_proof = await self.db.scalar(
-            select(Capability).where(
-                Capability.user_id == self.user_id,
-                Capability.name == "media",
-                Capability.status == "proven",
+            media_proof = await self.db.scalar(
+                select(Capability).where(
+                    Capability.user_id == self.user_id,
+                    Capability.name == "media",
+                    Capability.status == "proven",
+                )
             )
-        )
-        if media_proof:
-            from app.services.discovery import DiscoveryService
+            if media_proof:
+                from app.services.discovery import DiscoveryService
 
-            await DiscoveryService(self.db, self.user_id).discover(redis=self.redis)
-        generator = GenerationService(self.db, self.user_id, self.run.id)
-        checkpoint_key = f"daily-brief:{account.id}:{account.ig_user_id}:{day}"
+                await DiscoveryService(self.db, self.user_id).discover(redis=self.redis)
+        generator = GenerationService(self.db, self.user_id, self.run.id, platform=platform)
+        # Instagram checkpoint key is unchanged (back-compat); other
+        # platforms get their own frozen-brief checkpoint.
+        checkpoint_key = (
+            f"daily-brief:{account.id}:{account.ig_user_id}:{day}"
+            if platform == "instagram" and account
+            else f"daily-brief:{platform}:{account_key}:{day}"
+        )
         checkpoint = await self.db.scalar(
             select(EngineEvent).where(
                 EngineEvent.user_id == self.user_id, EngineEvent.event_key == checkpoint_key
             )
         )
+        brief = None
         if checkpoint:
             brief = await self.db.get(IntelligenceBrief, checkpoint.data["brief_id"])
             from app.services.engine_policy import aware
 
             if brief is None or aware(brief.expires_at) <= now():
-                raise AppError(
-                    "BRIEF_EXPIRED",
-                    "Daily source snapshot expired; wait for the next local delivery day",
-                    409,
-                )
-            evidence, objective = brief.data["evidence"], brief.data["objective"]
-            # If a lane was empty when the brief froze (e.g. trends arrived later),
-            # refill only the missing lanes without inventing replacements for filled ones.
-            generator = GenerationService(self.db, self.user_id, self.run.id)
+                # Expired/missing frozen brief must not dead-end the day:
+                # fall through and freeze a fresh brief for today.
+                brief = None
+            elif (brief.data or {}).get("platform", "instagram") != platform:
+                brief = None  # never reuse another platform's frozen brief
+        candidate_pool_summary = None
+        if brief is not None:
+            evidence = dict(brief.data.get("evidence") or {})
+            objective = brief.data.get("objective") or "both"
+            candidate_pool_summary = (brief.data or {}).get("candidate_pool")
+            # F091: if a lane was empty when the brief froze (e.g. trends
+            # arrived later), refill creates a NEW brief version; the
+            # frozen brief is never mutated in place.
+            updates = {}
             for lane in ("own", "leader", "trend"):
                 if not evidence.get(lane):
-                    evidence[lane] = await generator.evidence(lane)
+                    fresh = await generator.evidence(lane, platform=platform)
+                    if fresh:
+                        updates[lane] = fresh
+            if updates:
+                evidence = {**evidence, **updates}
+                evidence, candidate_pool_summary = await self._candidate_pool_gate(
+                    evidence, platform, generator.llm
+                )
+                from app.services import completion_engine as _ce
+
+                brief = await _ce.create_brief_version(
+                    self.db,
+                    self.user_id,
+                    brief.id,
+                    {lane: evidence[lane] for lane in updates},
+                    commit=False,
+                    data_updates={"candidate_pool": candidate_pool_summary},
+                )
+                checkpoint.subject_id = brief.id
+                checkpoint.data = {"brief_id": brief.id}
+                await self.db.commit()
+                evidence = dict(brief.data.get("evidence") or {})
         else:
-            evidence = {lane: await generator.evidence(lane) for lane in ("own", "leader", "trend")}
+            evidence = {
+                lane: await generator.evidence(lane, platform=platform)
+                for lane in ("own", "leader", "trend")
+            }
+            # F027: top-10 freshness-gated pool + joint selection consumed
+            # before the brief freezes, with labelled fallback per lane.
+            evidence, candidate_pool_summary = await self._candidate_pool_gate(
+                evidence, platform, generator.llm
+            )
             objective = (profile.data.get("strategy") if profile else "both") or "both"
             if objective == "balanced":
                 objective = "both"
-            from app.services.weekly import strategy_for_day
+            weekly = None
+            if platform == "instagram":
+                from app.services.weekly import strategy_for_day
 
-            weekly = await strategy_for_day(self.db, self.user_id, day)
-            if weekly:
-                objective = weekly["day"]["objective"]
+                weekly = await strategy_for_day(self.db, self.user_id, day)
+                if weekly:
+                    objective = weekly["day"]["objective"]
             brief_data = {
-                "learning_context": await generator.learning_prompt_context(),
+                "learning_context": (
+                    await generator.learning_prompt_context()
+                    if platform == "instagram"
+                    else {
+                        "mode": "platform_scoped",
+                        "platform": platform,
+                        "status": "unavailable_no_platform_learning",
+                        "cross_platform_data_used": False,
+                    }
+                ),
                 "policy_versions": self.run.context.get("foundation_snapshot", {}),
-                "platform": "instagram",
-                "account_id": account.id,
+                "platform": platform,
+                "account_id": account.id if account else None,
+                "account_key": account_key,
                 "day": str(day),
                 "timezone": str(zone),
                 "objective": objective,
                 "weekly_strategy": weekly,
                 "evidence": evidence,
-                "profile": await effective_profile(self.db, self.user_id),
+                "candidate_pool": candidate_pool_summary,
+                "brief_version": 1,
+                "immutable": True,
+                "profile": (
+                    await effective_profile(self.db, self.user_id)
+                    if platform == "instagram"
+                    else await generator._platform_profile(platform)
+                ),
                 "policy": "creator-2026-11-03.1",
             }
-            brief = IntelligenceBrief(
-                user_id=self.user_id,
-                account_id=account.id,
-                data=brief_data,
-                fingerprint=fingerprint(brief_data),
-                expires_at=now().astimezone(zone).replace(hour=0, minute=0, second=0, microsecond=0)
-                + timedelta(days=1),
-            )
-            self.db.add(brief)
-            await self.db.flush()
-            self.db.add(
-                EngineEvent(
+            if account is not None:
+                brief = IntelligenceBrief(
                     user_id=self.user_id,
-                    event_key=checkpoint_key,
-                    kind="brief_frozen",
-                    subject_id=brief.id,
-                    data={"brief_id": brief.id},
+                    account_id=account.id,
+                    data=brief_data,
+                    fingerprint=fingerprint(brief_data),
+                    expires_at=now().astimezone(zone).replace(
+                        hour=0, minute=0, second=0, microsecond=0
+                    )
+                    + timedelta(days=1),
                 )
-            )
-            await self.db.commit()
+                self.db.add(brief)
+                await self.db.flush()
+                if checkpoint is not None:
+                    checkpoint.subject_id = brief.id
+                    checkpoint.data = {"brief_id": brief.id}
+                else:
+                    self.db.add(
+                        EngineEvent(
+                            user_id=self.user_id,
+                            event_key=checkpoint_key,
+                            kind="brief_frozen",
+                            subject_id=brief.id,
+                            data={"brief_id": brief.id},
+                        )
+                    )
+                await self.db.commit()
+            else:
+                # No Instagram account to FK the brief to: in-memory frozen
+                # brief for this run; package persists per-platform below.
+                from uuid import uuid4
+
+                brief = SimpleNamespace(
+                    id=str(uuid4()),
+                    data=brief_data,
+                    fingerprint=fingerprint(brief_data),
+                    expires_at=now() + timedelta(days=1),
+                )
         await self._report(25, "evidence_ready")
         weekly_execution = brief.data.get("weekly_strategy")
         effort_guidance = weekly_execution["day"] if weekly_execution else None
@@ -800,17 +1055,26 @@ class EngineOrchestrator:
         from app.db.session import Session
 
         brief_ref = SimpleNamespace(id=brief.id, data=brief.data)
-        shared_learning = await generator.learning_context()
+        shared_learning = (
+            await generator.learning_context() if platform == "instagram" else None
+        )
 
         async def _lane_candidates(lane):
             async with Session() as lane_db:
-                gen = GenerationService(lane_db, self.user_id, self.run.id)
-                gen._learning_state = shared_learning
+                gen = GenerationService(lane_db, self.user_id, self.run.id, platform=platform)
+                if shared_learning is not None:
+                    gen._learning_state = shared_learning
                 # cache=False: the pool is cached on the main session below,
                 # after the gather — concurrent lane sessions must not each
                 # write the cache row (see cache_candidates).
                 pool, rejected = await gen.candidates(
-                    lane, objective, evidence[lane], list(exclude), brief_ref, cache=False
+                    lane,
+                    objective,
+                    evidence[lane],
+                    list(exclude),
+                    brief_ref,
+                    cache=False,
+                    platform=platform,
                 )
                 return lane, pool, rejected
 
@@ -836,6 +1100,8 @@ class EngineOrchestrator:
                 pools[lane] = pool
             else:
                 blocked.append({"lane": lane, "reason": "freshness_or_format_exhausted"})
+        # F027 joint selection consumed in candidate ranking.
+        self._apply_joint_selection(pools, candidate_pool_summary)
         from itertools import product
 
         from app.services.engine_policy import freshness
@@ -885,6 +1151,12 @@ class EngineOrchestrator:
             "CONCEPT_CHANGED",
             "SOURCE_MISMATCH",
             "LLM_UNAVAILABLE",
+            # Unchanged evidence on day 2 can legitimately produce a
+            # too-similar card; that must degrade one lane (fallback /
+            # previous-package reuse), never fail the whole Daily 3 job.
+            "DUPLICATE_CONTENT",
+            "DUPLICATE_HOOKS",
+            "SOURCE_UNAVAILABLE",
         }
         sanitize = (
             " Do not invent brand, product, dish, venue, or person names. "
@@ -911,6 +1183,7 @@ class EngineOrchestrator:
                 existing_by_lane[lane] = {
                     "idea_id": idea.id,
                     "lane": lane,
+                    "platform": platform,
                     "format": existing.format,
                     "objective": existing.objective,
                     "content": idea.data,
@@ -921,8 +1194,9 @@ class EngineOrchestrator:
 
         async def _generate_lane(candidate, concept, instruction):
             async with Session() as lane_db:
-                gen = GenerationService(lane_db, self.user_id, self.run.id)
-                gen._learning_state = shared_learning
+                gen = GenerationService(lane_db, self.user_id, self.run.id, platform=platform)
+                if shared_learning is not None:
+                    gen._learning_state = shared_learning
                 return await gen.generate(
                     candidate["lane"],
                     candidate["format"],
@@ -931,6 +1205,7 @@ class EngineOrchestrator:
                     frozen_evidence=evidence[candidate["lane"]],
                     concept=concept,
                     instruction=instruction,
+                    platform=platform,
                 )
 
         # Two attempt rounds, as before: round 0 with the selected concept,
@@ -1025,7 +1300,9 @@ class EngineOrchestrator:
         for lane in ("own", "leader", "trend"):
             if lane in have:
                 continue
-            lane_evidence = evidence.get(lane) or await generator.evidence(lane)
+            lane_evidence = evidence.get(lane) or await generator.evidence(
+                lane, platform=platform
+            )
             if not lane_evidence:
                 blocked.append(
                     {
@@ -1054,6 +1331,7 @@ class EngineOrchestrator:
                         exclude=exclude,
                         frozen_evidence=lane_evidence,
                         instruction="Keep this practical and generic for a first pack.",
+                        platform=platform,
                     )
                 except AppError:
                     data = generator._fallback_idea(lane, fmt, objective, lane_evidence)
@@ -1084,32 +1362,122 @@ class EngineOrchestrator:
                 "Leader lane blocked: the selected influencer has no public reels, "
                 "so no leader card was generated from this influencer."
             )
+        # Previous-day package reuse: if a lane still has no card, reuse the
+        # latest earlier package's card for that lane, honestly labelled.
+        # This is the package-cache guarantee that Daily 3 is never empty
+        # after a first successful day, even if evidence/LLM fail today.
+        if len(cards) < 3:
+            try:
+                from app.services import ops_metrics
+                from app.services.llm_cache import daily_package_latest_before
+
+                previous = await daily_package_latest_before(
+                    self.db, self.user_id, account_key, day
+                )
+                if previous is not None:
+                    have = {c.get("lane") for c in cards if isinstance(c, dict)}
+                    for card in (previous.package or {}).get("cards") or []:
+                        lane = card.get("lane") if isinstance(card, dict) else None
+                        card_platform = (
+                            card.get("platform")
+                            or (previous.package or {}).get("platform")
+                            or "instagram"
+                        )
+                        if (
+                            lane in ("own", "leader", "trend")
+                            and lane not in have
+                            and card_platform == platform
+                        ):
+                            cards.append(
+                                {
+                                    **card,
+                                    "reused_from_day": str(previous.day),
+                                    "reuse_reason": "evidence_or_generation_unavailable_today",
+                                }
+                            )
+                            have.add(lane)
+                            blocked = [b for b in blocked if b.get("lane") != lane]
+                            ops_metrics.inc("daily3_package_hit")
+                    if len(cards) < 3:
+                        ops_metrics.inc("daily3_package_miss")
+                else:
+                    ops_metrics.inc("daily3_package_miss")
+            except Exception:
+                await self.db.rollback()
+        # F026: every card carries a predicted range or the honest
+        # unavailable envelope (previous-day reuse keeps its own).
+        from app.services import completion_engine as _ce
+
+        await _ce.attach_predicted_ranges(self.db, self.user_id, cards, platform=platform)
         result = {
+            "status": "ready" if len(cards) == 3 else "partial",
             "day": str(day),
             "timezone": str(zone),
-            "platform": "instagram",
-            "provider_user_id": account.ig_user_id,
+            "platform": platform,
+            "provider_user_id": provider_user_id,
             "learning_mode_at_selection": (brief.data.get("learning_context") or {}).get(
                 "mode", "peer_led"
             ),
             "cards": cards,
             "blocked_lanes": blocked,
             "brief_id": brief.id,
+            "brief_version": (brief.data or {}).get("brief_version", 1),
+            "candidate_pool": candidate_pool_summary,
             "weekly_guidance": weekly_execution,
             "complete": len(cards) == 3,
             "candidate_count": sum(len(pool) for pool in pools.values()),
             "selected_indices": {c["lane"]: c["index"] for c in selected},
             "limitations": result_limitations,
         }
-        # Persist partial supply honestly. Same-day reads do not duplicate model spend.
-        self.db.add(
-            DailySet(
-                user_id=self.user_id,
-                account_id=account.id,
-                provider_user_id=account.ig_user_id,
-                day=day,
-                brief_id=brief.id,
-                data=result,
+        # Persist partial supply honestly. Same-day reads do not duplicate
+        # model spend. DailySet carries platform since migration 0009;
+        # non-Instagram sets persist via the per-platform
+        # package record + platform-scoped package cache below.
+        if platform == "instagram" and account is not None:
+            self.db.add(
+                DailySet(
+                    user_id=self.user_id,
+                    account_id=account.id,
+                    provider_user_id=account.ig_user_id,
+                    day=day,
+                    platform=platform,
+                    brief_id=brief.id,
+                    data=result,
+                )
             )
-        )
+        else:
+            try:
+                from app.services.completion_platforms import record_daily3_package
+
+                await record_daily3_package(self.db, self.user_id, platform, str(day), result)
+            except Exception:
+                pass  # package record is resilience, never a failure source
+        try:
+            from app.models.platform import DailyPackageCache
+            from app.services.llm_cache import fingerprint as _fp
+
+            lane_fps = {
+                lane: _fp(evidence.get(lane) or []) for lane in ("own", "leader", "trend")
+            }
+            existing_pkg = await self.db.scalar(
+                select(DailyPackageCache).where(
+                    DailyPackageCache.user_id == self.user_id,
+                    DailyPackageCache.account_key == account_key,
+                    DailyPackageCache.day == day,
+                )
+            )
+            if existing_pkg is None:
+                existing_pkg = DailyPackageCache(
+                    user_id=self.user_id, account_key=account_key, day=day
+                )
+                self.db.add(existing_pkg)
+            existing_pkg.fingerprint = _fp(lane_fps)
+            existing_pkg.lane_fingerprints = lane_fps
+            existing_pkg.package = result
+            existing_pkg.generated_at = now()
+            existing_pkg.updated_at = now()
+            result["evidence_fingerprint"] = existing_pkg.fingerprint
+            result["lane_fingerprints"] = lane_fps
+        except Exception:
+            pass  # package cache is a resilience layer, never a failure source
         return result

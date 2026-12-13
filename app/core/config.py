@@ -9,6 +9,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
     app_secret_key: SecretStr = SecretStr("development-only-change-this-key-before-deploying")
     environment: str = "development"
+    # Always-on, metadata-only access logs make API failures searchable without
+    # logging request bodies, credentials, cookies, or response payloads.
+    api_access_logging: bool = True
     api_debug_logging: bool = False
     api_debug_log_chunk_chars: int = Field(default=10000, ge=500, le=30000)
     database_url: str = "postgresql+asyncpg://audit:audit@localhost:5432/audit"
@@ -106,7 +109,9 @@ class Settings(BaseSettings):
     model_web_search: str = "gpt-4o-mini"
     llm_structured_outputs: bool = True
     model_embedding: str = "openai/text-embedding-3-small"
-    embeddings_enabled: bool = False
+    # On by default (pgvector memory/DNA/fingerprints). Embedding failures are
+    # non-fatal: retrieval falls back to recency/importance ranking.
+    embeddings_enabled: bool = True
     embedding_dimensions: int = 1536
     memory_top_k: int = 12
     llm_timeout_seconds: int = 180
@@ -125,6 +130,70 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = 300
     access_token_minutes: int = 15
     refresh_token_days: int = 30
+    # --- Pivot v2: stability / caching / integrations -----------------------
+    # DB pool (per process). Sized for API+worker sharing one Postgres.
+    db_pool_size: int = Field(default=10, ge=1, le=100)
+    db_max_overflow: int = Field(default=10, ge=0, le=100)
+    db_pool_recycle_seconds: int = Field(default=1800, ge=60, le=86400)
+    db_pool_timeout_seconds: int = Field(default=30, ge=1, le=300)
+    db_statement_timeout_ms: int = Field(default=120000, ge=1000, le=1800000)
+    # Shared outbound HTTP client pool (LLM/Google/Stripe). One client per
+    # process, connection limits + keepalive so multi-day runs reuse sockets
+    # instead of paying TLS handshakes (and leaking) per call.
+    http_max_connections: int = Field(default=50, ge=5, le=500)
+    http_max_keepalive: int = Field(default=20, ge=0, le=200)
+    http_keepalive_expiry_seconds: float = Field(default=60.0, gt=0, le=600)
+    llm_max_concurrency: int = Field(default=16, ge=1, le=128)
+    # Exact-match LLM response cache: Redis short TTL + Postgres long window
+    # (analysis_reuse_days). Cache key hashes task+model+prompt version+
+    # evidence fingerprint; a hit never calls the provider.
+    llm_cache_enabled: bool = True
+    llm_cache_redis_ttl_seconds: int = Field(default=21600, ge=60, le=604800)
+    llm_cache_max_result_bytes: int = Field(default=262144, ge=1024, le=4194304)
+    # Tasks whose output may be reused verbatim for identical evidence.
+    # Writing tasks that must feel fresh (regenerate/reignite) are excluded.
+    llm_cacheable_tasks: str = (
+        "analysis,deep_dive,audit,subject_audit,engine_candidates,comment_labels,"
+        "niche_mix,caption_extract,creator_identity,winner_families,pattern_membership,"
+        "request_clusters,image_facts,carousel_sequence,weekly_strategy,pattern_discovery"
+    )
+    # Tightly gated semantic cache for evidence briefs: only reuse when cosine
+    # similarity is at/above this AND the evidence fingerprint matches exactly.
+    semantic_cache_enabled: bool = False
+    semantic_cache_min_similarity: float = Field(default=0.985, ge=0.9, le=1.0)
+    # Apify gate. Effective only when enabled AND token present; otherwise the
+    # system degrades to official/metadata-only paths and labels coverage.
+    apify_enabled: bool = True
+    # Stripe (dynamic plans). Empty = billing honestly unavailable (503).
+    stripe_secret_key: SecretStr = SecretStr("")
+    stripe_publishable_key: str = ""
+    stripe_webhook_secret: SecretStr = SecretStr("")
+    stripe_success_url: str = ""
+    stripe_cancel_url: str = ""
+    stripe_portal_return_url: str = ""
+    # Google APIs for brand discovery. Empty = honest 503, never fabricated.
+    google_api_key: SecretStr = SecretStr("")
+    google_custom_search_cx: str = ""
+    google_youtube_api_key: SecretStr = SecretStr("")
+    google_places_api_key: SecretStr = SecretStr("")
+    google_oauth_client_id: str = ""
+    google_oauth_client_secret: SecretStr = SecretStr("")
+    # Retention / housekeeping (worker cron). Bounds long-running growth.
+    llm_call_retention_days: int = Field(default=180, ge=7, le=3650)
+    audit_run_retention_days: int = Field(default=365, ge=30, le=3650)
+    daily_package_retention_days: int = Field(default=90, ge=7, le=730)
+
+    @property
+    def apify_effective(self) -> bool:
+        return bool(self.apify_enabled and self.apify_token.get_secret_value().strip())
+
+    @property
+    def stripe_configured(self) -> bool:
+        return bool(self.stripe_secret_key.get_secret_value().strip())
+
+    @property
+    def llm_cacheable_task_set(self) -> set[str]:
+        return {p.strip() for p in self.llm_cacheable_tasks.split(",") if p.strip()}
 
     @property
     def llm_fallback_list(self) -> list[str]:

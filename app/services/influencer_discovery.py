@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import urlparse, unquote
+from urllib.parse import unquote, urlparse
 
 RESERVED_HANDLES = {
     "explore",

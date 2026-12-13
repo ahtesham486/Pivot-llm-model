@@ -38,6 +38,26 @@ async def test_fallback_outage_does_not_retry_exhausted_invalid_output(monkeypat
 
 @respx.mock
 async def test_repair_preserves_reasoning_and_auth(monkeypatch):
+    # respx mocks the transport, so proxy env is irrelevant here — but a
+    # NO_PROXY containing bare IPv6 entries (this VM: "::1", "fd8b:...::1")
+    # makes httpx 0.29 raise InvalidURL while *constructing* the shared
+    # AsyncClient, before any mock is reached (documented sandbox issue in
+    # CODEX-INSTRUCTIONS.md). Isolate from host proxy config and reset the
+    # process-wide pooled client so it is rebuilt proxy-free, then dropped.
+    for name in (
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    from app.services.http_pool import close_http_client
+
+    await close_http_client()
     monkeypatch.setenv("OPENROUTER_API_KEY", "fake-key")
     monkeypatch.setenv("LLM_PROVIDER", "openrouter")
     monkeypatch.setenv("LLM_REASONING_ENABLED", "false")
@@ -87,6 +107,7 @@ async def test_repair_preserves_reasoning_and_auth(monkeypatch):
     assert "Validation issues:" in second["messages"][-1]["content"]
     assert all(call.request.headers["Authorization"] == "Bearer fake-key" for call in route.calls)
     assert db.add.call_count == 2
+    await close_http_client()
     get_settings.cache_clear()
 
 

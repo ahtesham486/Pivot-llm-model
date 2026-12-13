@@ -180,6 +180,15 @@ async def create_job(db, redis, user_id, kind, context=None, *, commit=True):
     )
     db.add(run)
     await db.flush()
+    # Plan quota enforcement in the same transaction as job creation
+    # (no-op when the plan defines no quota; idempotent replays return
+    # earlier and never double-consume).
+    from app.services.entitlements import consume_quota
+
+    await consume_quota(
+        db, user_id, "daily3_per_day" if action == "daily3" else "jobs_per_day",
+        commit=False,
+    )
     if request_key:
         db.add(
             EngineRequest(

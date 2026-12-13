@@ -61,7 +61,9 @@ class CreatorProfileInput(Input):
     leader_tier: Literal["mega", "macro", "mid", "micro"] | None = None
     tone: str = Field(default="", max_length=1000)
     paused: bool = False
-    daily_auto_generate: bool = False
+    # Default ON: Daily 3 must generate every day for active creators.
+    # (Was False, so day-1 bootstrap worked and nothing enqueued day 2.)
+    daily_auto_generate: bool = True
     daily_story_auto_generate: bool = False
     daily_story_count: Literal[2, 3] = 3
     daily_delivery_time: str = Field(default="09:00", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")

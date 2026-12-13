@@ -46,13 +46,20 @@ async def test_fake_apify_cache_cost_limits_and_normalization(harness):
         second = await service.get_recent_reels("creator", 10)
         assert first == second
         assert first[0].likes_count is None
+        # Two-phase fetch (commit 90ac1fa): lightweight metadata for all 10
+        # first, then the paid transcript add-on only for the 1 reel that
+        # survives duration filtering. The repeat call above is cache-served,
+        # so these two starts are the total.
         assert actor.start.call_count == 2
-        assert actor.start.call_args.kwargs["max_items"] == 10
-        assert (
-            actor.start.call_args.kwargs["max_total_charge_usd"]
-            == service.settings.apify_max_charge_usd
+        metadata_call, transcript_call = actor.start.call_args_list
+        assert metadata_call.kwargs["max_items"] == 10
+        assert metadata_call.kwargs["run_input"]["includeTranscript"] is False
+        assert transcript_call.kwargs["max_items"] == 1
+        assert transcript_call.kwargs["run_input"]["includeTranscript"] is True
+        assert all(
+            call.kwargs["max_total_charge_usd"] == service.settings.apify_max_charge_usd
+            for call in actor.start.call_args_list
         )
-        assert actor.start.call_args.kwargs["run_input"]["includeTranscript"] is True
         cached = await db.scalar(select(ScrapeCache))
         assert "signed" not in str(cached.data)
         with pytest.raises(ScrapeError):

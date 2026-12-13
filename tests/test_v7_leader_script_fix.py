@@ -195,16 +195,14 @@ async def test_leader_lane_blocked_when_selected_leader_has_no_reels(harness, mo
 
 
 async def test_leader_placeholder_still_seeds_when_no_leader_selected(harness, monkeypatch):
-    # First-day demo case: nothing was selected, so nothing failed — the
-    # starter placeholder still surfaces the lane.
+    # v4 F090: placeholder seeding removed — no leader selected means an
+    # honestly empty lane with a recorded reason, never fabricated evidence.
     factory, user_id = await _leader_setup(harness, monkeypatch, selected=False)
     async with factory() as db:
         gen = GenerationService(db, user_id)
         items = await gen.evidence("leader")
-        assert len(items) == 1
-        assert items[0]["id"].startswith("starter:leader:")
-        assert items[0]["qualification"] == "starter_placeholder_until_leader_ready"
-        assert "leader" not in gen.blocked_evidence_reasons
+        assert items == []
+        assert gen.blocked_evidence_reasons.get("leader")
 
 
 # ---------------------------------------------------------------------------

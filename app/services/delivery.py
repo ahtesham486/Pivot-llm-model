@@ -14,7 +14,9 @@ from app.services.queue import create_job, safe_dispatch
 def delivery_due(profile, instant: datetime):
     local = aware(instant).astimezone(ZoneInfo(profile.timezone))
     data = profile.data
-    if not data.get("daily_auto_generate") or data.get("paused"):
+    # Missing flag = enabled (profiles created before the default flipped);
+    # only an explicit False opts out. Story delivery passes an explicit bool.
+    if data.get("daily_auto_generate", True) is False or data.get("paused"):
         return None
     if data.get("holiday_until") and str(local.date()) <= data["holiday_until"]:
         return None
@@ -52,8 +54,18 @@ async def enqueue_delivery(db, redis, user_id, instant=None):
             DailySet.provider_user_id == account.ig_user_id,
         )
     )
-    if prior or delivered:
+    if delivered:
         return None
+    if prior:
+        # A queued marker must not burn the whole day when its job failed or
+        # was cancelled: allow exactly one re-enqueue by repointing the marker.
+        from app.models.entities import AuditRun
+
+        prior_run = await db.get(AuditRun, prior.subject_id) if prior.subject_id else None
+        if prior_run is None or prior_run.status not in {"failed", "cancelled"}:
+            return None
+        await db.delete(prior)
+        await db.flush()
     run = await create_job(
         db,
         redis,

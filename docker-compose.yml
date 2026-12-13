@@ -1,5 +1,9 @@
 services:
   postgres:
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
     image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: audit
@@ -12,8 +16,12 @@ services:
       interval: 5s
       retries: 10
   redis:
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
     image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes"]
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "512mb", "--maxmemory-policy", "volatile-lru", "--auto-aof-rewrite-percentage", "100", "--auto-aof-rewrite-min-size", "64mb"]
     volumes: ["redis_data:/data"]
     ports: ["127.0.0.1:6379:6379"]
     healthcheck:
@@ -30,23 +38,37 @@ services:
     depends_on:
       postgres: {condition: service_healthy}
   api:
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
     build: .
     env_file: .env
     environment:
       <<: *backend
       PYTHONPATH: /srv
-    volumes: ["./app:/srv/app", "uploads_data:/srv/.local/uploads", "models_data:/srv/.local/models"]
+    volumes: ["uploads_data:/srv/.local/uploads", "models_data:/srv/.local/models"]
     ports: ["127.0.0.1:8000:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     depends_on:
       migrate: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
   worker:
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
     build: .
     env_file: .env
     environment:
       <<: *backend
       PYTHONPATH: /srv
-    volumes: ["./app:/srv/app", "uploads_data:/srv/.local/uploads", "models_data:/srv/.local/models"]
+    volumes: ["uploads_data:/srv/.local/uploads", "models_data:/srv/.local/models"]
     command: ["arq", "app.workers.jobs.WorkerSettings"]
     depends_on:
       migrate: {condition: service_completed_successfully}

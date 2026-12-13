@@ -31,9 +31,9 @@ tests/test_engine_idea_references_fix.py and tests/test_daily3_fix.py.
 
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from unittest.mock import AsyncMock, Mock
 
 from app.core.errors import AppError
 from app.models.entities import User

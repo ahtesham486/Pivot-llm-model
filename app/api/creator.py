@@ -91,7 +91,17 @@ async def influencers(user: CurrentUser, db: DB, include_inactive: bool = False)
         else selected_leaders(user.id)
     )
     items = (await db.scalars(query)).all()
-    return [{"id": item.id, "username": item.username, "profile": item.profile} for item in items]
+    # F086: leader identity stays hidden in creator-facing outputs.
+    from app.services.completion_leaders import leader_alias, redact_creator_payload
+
+    return await redact_creator_payload(
+        db,
+        user.id,
+        [
+            {"id": item.id, "alias": leader_alias(item.id), "profile": item.profile}
+            for item in items
+        ],
+    )
 
 
 @router.put(

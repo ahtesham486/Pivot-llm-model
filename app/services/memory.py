@@ -18,21 +18,25 @@ class MemoryService:
         )
         relevant = {}
         if self.s.embeddings_enabled and self.db.bind.dialect.name == "postgresql":
-            vector = await self.llm.embed(query)
-            distance = UserMemory.embedding.cosine_distance(vector)
-            matches = (
-                await self.db.execute(
-                    select(UserMemory.id, distance)
-                    .where(
-                        UserMemory.user_id == self.user_id,
-                        UserMemory.superseded_by.is_(None),
-                        UserMemory.embedding.is_not(None),
+            try:
+                vector = await self.llm.embed(query)
+            except Exception:
+                vector = None  # degrade to recency/importance, never fail recall
+            if vector is not None:
+                distance = UserMemory.embedding.cosine_distance(vector)
+                matches = (
+                    await self.db.execute(
+                        select(UserMemory.id, distance)
+                        .where(
+                            UserMemory.user_id == self.user_id,
+                            UserMemory.superseded_by.is_(None),
+                            UserMemory.embedding.is_not(None),
+                        )
+                        .order_by(distance)
+                        .limit(self.s.memory_top_k * 4)
                     )
-                    .order_by(distance)
-                    .limit(self.s.memory_top_k * 4)
-                )
-            ).all()
-            relevant = {key: max(0, 1 - float(value)) for key, value in matches}
+                ).all()
+                relevant = {key: max(0, 1 - float(value)) for key, value in matches}
         rows = (await self.db.scalars(base.order_by(UserMemory.updated_at.desc()).limit(200))).all()
         if relevant:
             ids = {r.id for r in rows}
@@ -109,7 +113,10 @@ class MemoryService:
             row.embedding = None
             await self.db.flush()
             if self.s.embeddings_enabled:
-                row.embedding = await self.llm.embed(fact.content)
+                try:
+                    row.embedding = await self.llm.embed(fact.content)
+                except Exception:
+                    row.embedding = None  # backfilled later; fact itself is stored
         summary = await self.db.scalar(
             select(UserSummary).where(UserSummary.user_id == self.user_id)
         )

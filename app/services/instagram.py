@@ -42,8 +42,13 @@ class InstagramService:
         attempts = 3 if method.upper() == "GET" else 1
         for attempt in range(attempts):
             try:
-                async with httpx.AsyncClient(timeout=30) as client:
-                    response = await (self.client or client).request(method, url, **kwargs)
+                if self.client is not None:
+                    # Injected client owns its transport/pool; do not build
+                    # (and immediately discard) a default client per request.
+                    response = await self.client.request(method, url, **kwargs)
+                else:
+                    async with httpx.AsyncClient(timeout=30) as client:
+                        response = await client.request(method, url, **kwargs)
                 if response.status_code in {429, 500, 502, 503, 504}:
                     if attempt + 1 < attempts:
                         await asyncio.sleep(2**attempt)

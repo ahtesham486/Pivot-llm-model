@@ -6,7 +6,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.errors import AppError
-from app.models.engine import CreatorProfile, EngineEvent, IngestedPost, SourceEvidence
+from app.models.engine import EngineEvent, IngestedPost, SourceEvidence
 from app.models.entities import AuditRun, ContentIdea, InstagramAccount, Questionnaire, Reel, now
 from app.schemas.audit import ContentPiece
 from app.schemas.engine import (
@@ -27,9 +27,53 @@ from app.services.llm import LLMClient
 from app.services.memory import MemoryService
 
 
+def _trim_exclusions(exclude, limit=60):
+    """Bounded exclusion summaries for prompts (title/hook/topic only)."""
+    trimmed = []
+    for row in (exclude or [])[:limit]:
+        if isinstance(row, dict):
+            content = row.get("content") if isinstance(row.get("content"), dict) else row
+            trimmed.append(
+                {
+                    k: str(content.get(k))[:160]
+                    for k in ("title", "hook", "topic", "angle")
+                    if content.get(k)
+                }
+            )
+    return trimmed
+
+
+LANE_EVIDENCE_ORIGIN = {
+    "own": "creator_owned",
+    "leader": "leader_corpus",
+    "trend": "trend",
+}
+
+
+def is_placeholder_evidence(item) -> bool:
+    """F090: starter/placeholder material is never evidence."""
+    if not isinstance(item, dict):
+        return True
+    qualification = str(item.get("qualification") or "")
+    return bool(
+        item.get("starter_lane")
+        or item.get("starter")
+        or "starter_placeholder" in qualification
+        or str(item.get("id") or "").startswith("starter:")
+        or qualification in {"placeholder", "synthetic"}
+    )
+
+
+def real_evidence(items):
+    return [item for item in (items or []) if not is_placeholder_evidence(item)]
+
+
 class GenerationService:
-    def __init__(self, db, user_id, run_id=None):
+    def __init__(self, db, user_id, run_id=None, platform="instagram"):
         self.db, self.user_id, self.run_id = db, user_id, run_id
+        # F049: platform scopes evidence/DNA/learning. Default instagram
+        # preserves every existing call site's behaviour.
+        self.platform = (platform or "instagram").lower()
         self.llm = LLMClient(db, user_id, run_id)
         # Lanes whose evidence was refused (not merely empty), keyed by lane
         # to the block reason — read by the orchestrator when it blocks the
@@ -50,7 +94,100 @@ class GenerationService:
 
         return recommendation_context(await self.learning_context())
 
-    async def evidence(self, lane):
+    async def _platform_evidence(self, lane, platform):
+        """F049/F090: non-Instagram lane evidence, platform rows only.
+
+        Sources are SourceEvidence rows recorded for this platform plus
+        normalized PlatformContent rows for this platform/lane. Instagram
+        reels, identity and pattern evidence are never substituted; an
+        empty lane returns [] with an honest blocked reason.
+        """
+        clock = now()
+        items = []
+        rows = (
+            await self.db.scalars(
+                select(SourceEvidence)
+                .where(
+                    SourceEvidence.user_id == self.user_id,
+                    SourceEvidence.lane == lane,
+                    SourceEvidence.platform == platform,
+                    SourceEvidence.eligible.is_(True),
+                )
+                .order_by(SourceEvidence.observed_at.desc(), SourceEvidence.id)
+                .limit(50)
+            )
+        ).all()
+        for row in rows:
+            if row.expires_at and aware(row.expires_at) <= clock:
+                continue
+            item = {
+                "id": row.id,
+                "platform": platform,
+                "lane": lane,
+                "metrics": (row.data or {}).get("metrics", {}),
+                "caption": (row.data or {}).get("caption", ""),
+                "transcript": (row.data or {}).get("transcript"),
+                "topic": (row.data or {}).get("topic", ""),
+                "observed_at": row.observed_at.isoformat(),
+                "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+                "qualification": (row.data or {}).get(
+                    "qualification", "observed_sample_not_proven_pattern"
+                ),
+                "format": row.format
+                if row.format in {"reel", "carousel", "static", "story"}
+                else "static",
+                "evidence_origin": LANE_EVIDENCE_ORIGIN.get(lane, lane),
+            }
+            if not is_placeholder_evidence({**item, **(row.data or {})}):
+                items.append(item)
+        from app.models.platform import PlatformContent
+
+        content_rows = (
+            await self.db.scalars(
+                select(PlatformContent)
+                .where(
+                    PlatformContent.user_id == self.user_id,
+                    PlatformContent.platform == platform,
+                    PlatformContent.lane == lane,
+                )
+                .order_by(PlatformContent.published_at.desc().nullslast())
+                .limit(50)
+            )
+        ).all()
+        known_ids = {item["id"] for item in items}
+        for row in content_rows:
+            if row.id in known_ids or is_placeholder_evidence(row.data):
+                continue
+            data = row.data or {}
+            items.append(
+                {
+                    "id": row.id,
+                    "platform": platform,
+                    "lane": lane,
+                    "metrics": data.get("metrics") or {},
+                    "caption": data.get("caption") or data.get("text") or "",
+                    "transcript": data.get("transcript"),
+                    "topic": data.get("topic") or data.get("title") or "",
+                    "observed_at": (row.published_at or row.created_at).isoformat(),
+                    "expires_at": None,
+                    "qualification": data.get(
+                        "qualification", "observed_sample_not_proven_pattern"
+                    ),
+                    "format": row.format
+                    if row.format in {"reel", "carousel", "static", "story"}
+                    else "static",
+                    "evidence_origin": LANE_EVIDENCE_ORIGIN.get(lane, lane),
+                    "source_path": row.source_path,
+                }
+            )
+        if not items:
+            self.blocked_evidence_reasons[lane] = f"no_{platform}_{lane}_evidence"
+        return items
+
+    async def evidence(self, lane, platform=None):
+        platform = (platform or self.platform or "instagram").lower()
+        if platform != "instagram":
+            return await self._platform_evidence(lane, platform)
         clock = now()
         identity = await self.db.scalar(
             select(InstagramAccount).where(InstagramAccount.user_id == self.user_id)
@@ -245,78 +382,27 @@ class GenerationService:
                         "qualification": "observed_sample_not_proven_pattern",
                     }
                 )
+        # F090: placeholder/starter material is never evidence, and no
+        # placeholder is seeded here any more. An empty lane stays empty
+        # with an honest blocked reason; the orchestrator blocks the lane
+        # visibly and may reuse a labelled previous-day package card, but
+        # never fabricates a lane from synthetic evidence (Dec 4 2026:
+        # starter:leader card with metric null / confidence low).
+        items = real_evidence(items)
+        for item in items:
+            item.setdefault("platform", "instagram")
+            item.setdefault("evidence_origin", LANE_EVIDENCE_ORIGIN.get(lane, lane))
         if not items:
             if lane == "leader" and explicit_selection:
-                # A leader was explicitly selected but the scrape returned
-                # no usable reels. Seeding the starter placeholder here
-                # would let Daily 3 generate a leader card from synthetic
-                # evidence with no real reel behind it — live, Dec 4 2026:
-                # daveramsey failed bootstrap with SCRAPE_ERROR "No public
-                # reels were returned for this account", yet the leader
-                # card "Engaging Online Earning Tips" was built from
-                # starter:leader evidence (metric null, value null,
-                # confidence low). Return no evidence instead, so the
-                # orchestrator blocks the lane visibly (reason
-                # no_public_reels) instead of a fake-evidence card. The
-                # first-day demo case — no leader selected at all — keeps
-                # the placeholder below, because nothing was selected to
-                # fail. Previously scraped leaders are NOT reused here:
-                # the reel query above already filters to the active
-                # selection, so a prior leader's reels are excluded by
-                # design once the user switches.
                 structlog.get_logger().info(
                     "leader_lane_blocked_no_public_reels",
                     user_id=self.user_id,
                     run_id=self.run_id,
                 )
                 self.blocked_evidence_reasons["leader"] = "no_public_reels"
-                return []
-            profile = await self.db.scalar(
-                select(CreatorProfile).where(CreatorProfile.user_id == self.user_id)
-            )
-            questionnaire = await self.db.scalar(
-                select(Questionnaire).where(Questionnaire.user_id == self.user_id)
-            )
-            primary = str((questionnaire.data if questionnaire else {}).get("niche") or "").strip()
-            areas = [
-                str(a).strip()
-                for a in ((profile.data if profile else {}) or {}).get("content_areas") or []
-                if str(a).strip()
-            ]
-            # Questionnaire niche is the primary gate; Creator DNA areas are
-            # supporting context and must not silently replace it.
-            niche = primary or (areas[0] if areas else "creator")
-            # Demo / first-day packs must still surface 3 lanes. When leader or
-            # trend acquisition is still warming, seed a niche starter so Daily 3
-            # never sticks at "1 of 3".
-            if lane == "own" and areas:
-                topic = f"{niche} tip for creators"
-                caption = f"Practical {', '.join(areas[:2])} advice for your audience"
-                qualification = "creator_supplied_identity_context"
-            elif lane == "leader":
-                topic = f"What top {niche} creators are doing"
-                caption = f"A practical {niche} move inspired by leading accounts in your niche"
-                qualification = "starter_placeholder_until_leader_ready"
-            elif lane == "trend":
-                topic = f"Rising {niche} topic to post today"
-                caption = f"A timely {niche} angle while trend evidence finishes warming up"
-                qualification = "starter_placeholder_until_trend_ready"
             else:
-                topic = caption = qualification = None
-            if topic and profile:
-                items.append(
-                    {
-                        "id": f"starter:{lane}:{profile.id}",
-                        "metrics": {},
-                        "topic": topic,
-                        "caption": caption,
-                        "qualification": qualification,
-                        "format": "reel",
-                        "observed_at": profile.updated_at.isoformat(),
-                        "performance_proven": False,
-                        "starter_lane": True,
-                    }
-                )
+                self.blocked_evidence_reasons[lane] = f"no_{lane}_evidence"
+            return []
         # Competitor account identities/URLs are never included in writer inputs.
         if lane == "leader":
             import re
@@ -375,7 +461,13 @@ class GenerationService:
         return (text or f"{lane.title()} idea")[:80]
 
     def _fallback_idea(self, lane, fmt, objective, evidence, concept=None):
-        """Deterministic package so Daily 3 can still complete when free models flake."""
+        """Deterministic package so Daily 3 can still complete when free models flake.
+
+        F090: built only from real evidence; placeholder items are
+        dropped first, so a placeholder-only lane cannot produce a card
+        claiming an evidence source.
+        """
+        evidence = real_evidence(evidence)
         source = evidence[0] if evidence else {"id": "fallback", "topic": "Practical tip"}
         source_id = source.get("id") or "fallback"
         topic = self._human_topic(
@@ -472,7 +564,7 @@ class GenerationService:
                 "angle": angle,
                 "why_it_will_work": {
                     "text": f"Grounded in available {lane} evidence while the model was unavailable.",
-                    "evidence": [source_id],
+                    "evidence": [source_id] if evidence else [],
                 },
                 "hook": hook,
                 "alternative_hooks": alt,
@@ -531,23 +623,48 @@ class GenerationService:
                 "best_posting_time_suggestion": "Post when your audience is usually active.",
                 "estimated_duration_seconds": 24,
                 "difficulty": "easy",
-                "references": [source_id],
+                "references": [source_id] if evidence else [],
             }
             ContentPiece.model_validate(content)
+        from app.services import completion_engine as _ce
+
+        rationale, why_grounding = _ce.gate_rationale(
+            f"Starter {lane} pack from your available evidence. Open edit to refine.",
+            [{"source_id": source_id}] if evidence else [],
+            evidence,
+            lane=lane,
+        )
         return {
             "format": fmt if fmt in {"reel", "carousel", "static", "story"} else "reel",
             "lane": lane,
+            "platform": self.platform,
+            "evidence_origin": LANE_EVIDENCE_ORIGIN.get(lane, lane),
             "objective": objective,
             "category": category,
-            "rationale": f"Starter {lane} pack from your available evidence. Open edit to refine.",
-            "evidence": [{"source_id": source_id}],
+            "rationale": rationale,
+            "why_grounding": why_grounding,
+            "evidence": [{"source_id": source_id}] if evidence else [],
             "content": content,
             "limitations": [
                 "Starter draft — refine or AI-iterate before publishing.",
-            ],
+            ]
+            + ([] if evidence else ["No real lane evidence was available for this draft."]),
             "negative_reframe": None,
             "starter": True,
             "starter_label": "Starter pack",
+        }
+
+    async def _platform_profile(self, platform):
+        """F049: Creator DNA for one platform only (never Instagram DNA)."""
+        from app.services.completion_platforms import latest_platform_dna
+
+        dna = await latest_platform_dna(self.db, self.user_id, platform)
+        return {
+            "platform": platform,
+            "creator_dna": dna,
+            "dna_status": "recorded_platform_snapshot" if dna else "unavailable_no_platform_dna",
+            "cross_platform_data_used": False,
+            "execution_policy": {},
         }
 
     async def generate(
@@ -560,16 +677,29 @@ class GenerationService:
         objective="both",
         frozen_evidence=None,
         concept=None,
+        platform=None,
     ):
         if fmt not in {"reel", "carousel", "static", "story"}:
             raise AppError("FORMAT_UNAVAILABLE", "This production format is not enabled", 422)
+        platform = (platform or self.platform or "instagram").lower()
         from app.services.identity import effective_profile, enforce_subjects, generation_policy
 
-        evidence = frozen_evidence if frozen_evidence is not None else await self.evidence(lane)
+        evidence = (
+            frozen_evidence
+            if frozen_evidence is not None
+            else await self.evidence(lane, platform=platform)
+        )
+        # F090/F049: placeholder material and another platform's evidence
+        # can never ground a card, even if a stale frozen brief holds it.
+        evidence = [
+            item
+            for item in real_evidence(evidence)
+            if not item.get("platform") or str(item["platform"]).lower() == platform
+        ]
         from app.services.privacy import assert_sources_live
 
         await assert_sources_live(self.db, self.user_id, evidence)
-        if lane == "own" and any(
+        if platform == "instagram" and lane == "own" and any(
             item.get("qualification") in {"qualified_positive", "qualified_negative"}
             and not item.get("pattern_guard")
             for item in evidence
@@ -579,7 +709,11 @@ class GenerationService:
                 "Refresh legacy qualification through the current pattern registry",
                 409,
             )
-        pattern_guards = [item["pattern_guard"] for item in evidence if item.get("pattern_guard")]
+        pattern_guards = (
+            [item["pattern_guard"] for item in evidence if item.get("pattern_guard")]
+            if platform == "instagram"
+            else []
+        )
         if pattern_guards:
             from app.services.learning import validate_pattern_guards
 
@@ -628,19 +762,40 @@ class GenerationService:
             "story": StoryPackage,
         }
         payload = {
-            "learning_context": await self.learning_prompt_context(),
+            # F049: Instagram learning/DNA/identity policy never leak into
+            # another platform's generation; labelled unavailable instead.
+            "learning_context": (
+                await self.learning_prompt_context()
+                if platform == "instagram"
+                else {
+                    "mode": "platform_scoped",
+                    "platform": platform,
+                    "status": "unavailable_no_platform_learning",
+                    "cross_platform_data_used": False,
+                }
+            ),
             "lane": lane,
+            "platform": platform,
             "format": fmt,
             "objective": objective,
             "instruction": instruction,
             "evidence": evidence,
             "selected_concept": concept,
             "questionnaire": questionnaire.data if questionnaire else {},
-            "profile": await effective_profile(self.db, self.user_id),
-            "identity_policy": await generation_policy(
-                self.db, self.user_id, concept or instruction
+            "profile": (
+                await effective_profile(self.db, self.user_id)
+                if platform == "instagram"
+                else await self._platform_profile(platform)
             ),
-            "exclude": exclude or [],
+            "identity_policy": (
+                await generation_policy(self.db, self.user_id, concept or instruction)
+                if platform == "instagram"
+                else {
+                    "platform": platform,
+                    "status": "platform_scoped_no_instagram_identity_policy",
+                }
+            ),
+            "exclude": _trim_exclusions(exclude or []),
             "content_schema": schemas[fmt].model_json_schema(),
             "starter": lane == "own"
             and not any(e.get("qualification") == "qualified_positive" for e in evidence),
@@ -699,6 +854,16 @@ class GenerationService:
                 "note": "Subject review deferred because the model was unavailable.",
             }
         validate_references(data, evidence)
+        # F037: the Why-grounding audit gates the shipped rationale.
+        # Vague/uncited claims are deterministically repaired from the
+        # validated citations and labelled, never silently shipped.
+        from app.services import completion_engine as _ce
+
+        data["rationale"], data["why_grounding"] = _ce.gate_rationale(
+            data.get("rationale"), data.get("evidence"), evidence, lane=lane
+        )
+        data["platform"] = platform
+        data["evidence_origin"] = LANE_EVIDENCE_ORIGIN.get(lane, lane)
         if fmt == "story" and not any(e.get("format") == "story" for e in evidence):
             data["content"]["guidance_tier"] = "general"
         if fmt == "reel":
@@ -739,6 +904,17 @@ class GenerationService:
             data["starter"] = False
             data.pop("starter_label", None)
         data["pattern_source_guards"] = pattern_guards
+        # F026: own-history predicted range on the recommendation card
+        # (honest unavailable envelope when history is insufficient).
+        cache = getattr(self, "_predicted_range_cache", None)
+        if cache is None:
+            cache = self._predicted_range_cache = {}
+        cache_key = (platform, fmt)
+        if cache_key in cache:
+            data["predicted_range"] = {**cache[cache_key], "lane": lane}
+        else:
+            await _ce.attach_predicted_ranges(self.db, self.user_id, [data], platform=platform)
+            cache[cache_key] = data["predicted_range"]
         return data
 
     async def cache_candidates(self, lane, candidates, rejected, brief):
@@ -753,6 +929,8 @@ class GenerationService:
         testing showed the trend lane's committed row vanishing. One
         session writing the cache rows avoids that entirely.
         """
+        if not candidates:
+            return  # never cache an empty pool: it would poison same-day retries
         event_key = f"candidates:{brief.id}:{lane}"
         try:
             self.db.add(
@@ -773,10 +951,23 @@ class GenerationService:
             # pool; the caller already holds its own copy of the pool.
             await self.db.rollback()
 
-    async def candidates(self, lane, objective, evidence, exclude, brief, *, cache=True):
+    async def candidates(
+        self, lane, objective, evidence, exclude, brief, *, cache=True, platform=None
+    ):
+        platform = (platform or self.platform or "instagram").lower()
         from app.services.identity import effective_profile, generation_policy
         from app.services.privacy import assert_sources_live
 
+        # F090/F049: placeholders and other platforms' evidence never
+        # enter a candidate pool.
+        evidence = [
+            item
+            for item in real_evidence(evidence)
+            if not item.get("platform") or str(item["platform"]).lower() == platform
+        ]
+        if not evidence:
+            self.blocked_evidence_reasons[lane] = f"no_{lane}_evidence"
+            return [], [{"index": None, "reason": "no_real_evidence_placeholder_excluded"}]
         await assert_sources_live(self.db, self.user_id, evidence)
         event_key = f"candidates:{brief.id}:{lane}"
         prior = await self.db.scalar(
@@ -784,7 +975,7 @@ class GenerationService:
                 EngineEvent.user_id == self.user_id, EngineEvent.event_key == event_key
             )
         )
-        if prior:
+        if prior and prior.data.get("candidates"):
             return prior.data["candidates"], list((prior.data or {}).get("rejected") or [])
         candidates, rejected = [], []
         try:
@@ -792,16 +983,49 @@ class GenerationService:
                 "engine_candidates",
                 {
                     "learning_context": brief.data.get("learning_context")
-                    or await self.learning_prompt_context(),
+                    or (
+                        await self.learning_prompt_context()
+                        if platform == "instagram"
+                        else {
+                            "mode": "platform_scoped",
+                            "platform": platform,
+                            "status": "unavailable_no_platform_learning",
+                        }
+                    ),
                     "lane": lane,
+                    "platform": platform,
                     "objective": objective,
                     "evidence": evidence,
-                    "exclusions": exclude,
-                    "profile": await effective_profile(self.db, self.user_id),
-                    "identity_policy": await generation_policy(self.db, self.user_id),
+                    # Day-scoped variation: unchanged evidence must still yield
+                    # fresh candidates tomorrow (and must not exact-cache-hit
+                    # yesterday's pool). Exclusions are trimmed to title/hook
+                    # so prompt size does not grow with 30 days of full ideas.
+                    "brief_day": (brief.data or {}).get("day"),
+                    "exclusions": _trim_exclusions(exclude),
+                    "profile": (
+                        await effective_profile(self.db, self.user_id)
+                        if platform == "instagram"
+                        else await self._platform_profile(platform)
+                    ),
+                    "identity_policy": (
+                        await generation_policy(self.db, self.user_id)
+                        if platform == "instagram"
+                        else {
+                            "platform": platform,
+                            "status": "platform_scoped_no_instagram_identity_policy",
+                        }
+                    ),
                 },
                 CandidateBatch,
             )
+            if not isinstance(result, CandidateBatch):
+                # generate() contractually returns the requested schema; a
+                # wrong-type result is invalid model output, so take the
+                # deterministic fallback below instead of crashing Daily 3
+                # with AttributeError on result.lane.
+                raise AppError(
+                    "LLM_INVALID_OUTPUT", "Candidate batch had unexpected type", 502
+                )
             if result.lane != lane:
                 raise AppError("SOURCE_MISMATCH", "Candidate batch changed source lane", 502)
             dropped_ungrounded = False
@@ -871,9 +1095,12 @@ class GenerationService:
                         "selection_score": selection_score,
                         "ranking_basis": "source_local_ordinal_fit_and_observed_pattern_percentile",
                         **candidate,
+                        "platform": platform,
+                        "evidence_origin": LANE_EVIDENCE_ORIGIN.get(lane, lane),
                     }
                 )
-            if not candidates and dropped_ungrounded:
+            if not candidates:  # all rejected/ungrounded/empty -> deterministic fallback
+                _ = dropped_ungrounded
                 # Every candidate was ungrounded: fall through to the
                 # deterministic fallback below instead of returning an
                 # empty pool for the lane.
@@ -907,6 +1134,8 @@ class GenerationService:
                     {
                         "index": index,
                         "lane": lane,
+                        "platform": platform,
+                        "evidence_origin": LANE_EVIDENCE_ORIGIN.get(lane, lane),
                         "format": fmt
                         if fmt in {s["format"] for s in fit["scores"]}
                         else fit["winner"],
@@ -965,12 +1194,22 @@ class GenerationService:
             result["format"],
             result["objective"],
         )
+        platform = str(result.get("platform") or self.platform or "instagram").lower()
         state.metadata_json = {
             "negative_reframe": result.get("negative_reframe"),
             "pattern_source_guards": result.get("pattern_source_guards", []),
-            "learning_mode": (await self.learning_context()).mode,
+            "learning_mode": (
+                (await self.learning_context()).mode
+                if platform == "instagram"
+                else "platform_scoped"
+            ),
+            "platform": platform,
+            "evidence_origin": result.get("evidence_origin")
+            or LANE_EVIDENCE_ORIGIN.get(result["lane"], result["lane"]),
             "evidence": result["evidence"],
             "rationale": result["rationale"],
+            "why_grounding": result.get("why_grounding"),
+            "predicted_range": result.get("predicted_range"),
             "limitations": result["limitations"],
             "category": result["category"],
             "starter": result.get("starter", False),
@@ -987,6 +1226,21 @@ class GenerationService:
             "objective": state.objective,
             **state.metadata_json,
         }
+        # F039/F101 on-write embedding (key-gated, non-fatal, flush only —
+        # the caller owns commit). Stored tenant-scoped so the semantic
+        # anti-repetition/freshness layers are real when a key is present;
+        # without one they stay on the labelled lexical fallback.
+        from app.services.embeddings import embed_on_write, embedding_text
+
+        await embed_on_write(
+            self.db,
+            self.llm,
+            user_id=self.user_id,
+            kind="content",
+            ref_id=idea.id,
+            text=embedding_text(result["content"]),
+            data={"lane": result["lane"], "platform": platform, "format": result["format"]},
+        )
         return idea
 
     async def recent(self):

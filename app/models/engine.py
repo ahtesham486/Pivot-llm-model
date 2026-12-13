@@ -120,11 +120,18 @@ class DailySet(Owned, Base):
     __tablename__ = "daily_sets"
     __table_args__ = (
         UniqueConstraint(
-            "user_id", "account_id", "provider_user_id", "day", name="uq_daily_set_identity_day"
+            "user_id",
+            "account_id",
+            "provider_user_id",
+            "day",
+            "platform",
+            name="uq_daily_set_identity_day",
         ),
     )
     provider_user_id: Mapped[str] = mapped_column(String(100), default="unverified")
     account_id: Mapped[str] = mapped_column(ForeignKey("instagram_accounts.id", ondelete="CASCADE"))
+    # F049 v4: per-platform Daily 3 sets (migration 0009).
+    platform: Mapped[str] = mapped_column(String(30), default="instagram", server_default="instagram")
     day: Mapped[date] = mapped_column(Date)
     brief_id: Mapped[str] = mapped_column(ForeignKey("intelligence_briefs.id", ondelete="CASCADE"))
     data: Mapped[dict] = mapped_column(J)

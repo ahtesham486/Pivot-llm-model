@@ -21,6 +21,33 @@ from app.schemas.normalized import (
     normalize_reel,
 )
 
+_SHARED_CLIENT = None
+
+
+def _shared_apify_client(settings):
+    # One client per process. Previously every ApifyService built a new
+    # ApifyClientAsync and nothing ever closed it, leaking HTTP connections
+    # and FDs across days of worker uptime.
+    global _SHARED_CLIENT
+    if _SHARED_CLIENT is None:
+        http_timeout = max(90, settings.apify_timeout_seconds + 60)
+        _SHARED_CLIENT = ApifyClientAsync(
+            token=settings.apify_token.get_secret_value(),
+            max_retries=0,
+            timeout_secs=http_timeout,
+        )
+    return _SHARED_CLIENT
+
+
+async def close_shared_apify_client():
+    global _SHARED_CLIENT
+    client, _SHARED_CLIENT = _SHARED_CLIENT, None
+    close = getattr(client, "aclose", None) or getattr(client, "close", None)
+    if close is not None:
+        result = close()
+        if result is not None:
+            await result
+
 
 class ApifyService:
     def __init__(self, db, user_id, redis, client=None, run_id=None):
@@ -28,14 +55,16 @@ class ApifyService:
         self.run_id = run_id
         self.settings = get_settings()
         self.creator_username: str | None = None
-        # wait_for_finish long-polls; client timeout must exceed actor timeout or big
-        # accounts (e.g. hormozi) fail mid-wait and surface as "unavailable".
-        http_timeout = max(90, self.settings.apify_timeout_seconds + 60)
-        self.client = client or ApifyClientAsync(
-            token=self.settings.apify_token.get_secret_value(),
-            max_retries=0,
-            timeout_secs=http_timeout,
-        )
+        # F077: provider-reported cost of last scrape (usageTotalUsd);
+        # None when cached/unknown — never fabricated.
+        self.last_scrape_cost_usd = None
+        self.last_scrape_cost_basis = None
+        self._injected_client = client is not None
+        self.client = client or _shared_apify_client(self.settings)
+
+    @property
+    def enabled(self) -> bool:
+        return self.settings.apify_effective
 
     async def read_with_retry(self, operation):
         for attempt in range(3):
@@ -52,6 +81,15 @@ class ApifyService:
         from app.services.foundation_events import usage_record
 
         await require_processing(self.db, self.user_id)
+        if not self.settings.apify_effective and not self._injected_client:
+            raise ScrapeError(
+                "Apify is disabled or APIFY_TOKEN is not configured; "
+                "falling back to official/metadata-only data",
+                category="apify_disabled",
+                retry_safe=False,
+                source_path="official_or_metadata_only",
+                coverage="metadata_only",
+            )
         actors, route_version = await routed_models(self.db, "acquisition_" + kind, [actor])
         actor = actors[0]
         started = perf_counter()
@@ -73,6 +111,8 @@ class ApifyService:
                 )
             )
             if cached:
+                self.last_scrape_cost_usd = None
+                self.last_scrape_cost_basis = "cache_hit_no_provider_run"
                 return cached.data
             from app.models.engine import EngineEvent
 
@@ -128,15 +168,22 @@ class ApifyService:
                         max_total_charge_usd=Decimal(str(s.apify_max_charge_usd)),
                     )
                     checkpoint.data = {**checkpoint.data, "status": "accepted", "run_id": run["id"]}
-                    self.db.add(
-                        EngineEvent(
-                            user_id=self.user_id,
-                            event_key=f"apify-run:{run['id']}",
-                            kind="provider_run_accepted",
-                            subject_id=run["id"],
-                            data={"actor": actor, "cache_key": key},
+                    _accepted = await self.db.scalar(
+                        select(EngineEvent).where(
+                            EngineEvent.user_id == self.user_id,
+                            EngineEvent.event_key == f"apify-run:{run['id']}",
                         )
                     )
+                    if _accepted is None:
+                        self.db.add(
+                            EngineEvent(
+                                user_id=self.user_id,
+                                event_key=f"apify-run:{run['id']}",
+                                kind="provider_run_accepted",
+                                subject_id=run["id"],
+                                data={"actor": actor, "cache_key": key},
+                            )
+                        )
                     await self.db.commit()
                 completed = await asyncio.wait_for(
                     self.read_with_retry(
@@ -313,6 +360,12 @@ class ApifyService:
                         expires_at=now() + timedelta(seconds=s.scrape_cache_ttl_seconds),
                     )
                 )
+            self.last_scrape_cost_usd = completed.get("usageTotalUsd")
+            self.last_scrape_cost_basis = (
+                "provider_reported_usage_total_usd"
+                if self.last_scrape_cost_usd is not None
+                else "provider_did_not_report_cost"
+            )
             await self.db.commit()
             return normalized
 

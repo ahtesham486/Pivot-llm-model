@@ -83,3 +83,79 @@ alembic check
 Tests use SQLite with foreign keys enabled, fakeredis, a fake Apify SDK and mocked Instagram/OpenRouter. The end-to-end audit test runs every worker step, verifies persisted output and replays a completed step. CI additionally starts PostgreSQL/pgvector and Redis, migrates, checks schema drift, runs a real ARQ job, and tests vector retrieval. To run the infrastructure test locally, set `TEST_DATABASE_URL` to a **dedicated test database** that has been migrated and point `REDIS_URL` to a test Redis instance.
 
 See [docs/VALIDATION.md](docs/VALIDATION.md) for the actual checks run in this workspace, and [docs/DECISIONS.md](docs/DECISIONS.md) for tradeoffs and operational limits. No real Instagram authorization, paid Apify execution, or OpenRouter generation was performed during implementation.
+
+## Pivot v2 — stability, caching, plans, platforms (2026-12-13)
+
+See [docs/GAP-MATRIX-AND-ROOT-CAUSES.md](docs/GAP-MATRIX-AND-ROOT-CAUSES.md)
+for the full audit, Daily 3 next-day and 5-day-slowdown root causes, and the
+gap matrix. Summary:
+
+- **Daily 3 every day:** auto-generate defaults on, idempotency scoped per
+  local day, duplicate-content degrades one lane instead of failing the job,
+  expired briefs refreeze, empty candidate pools never cached, and a persisted
+  Daily 3 package cache reuses labelled previous-day lane cards when today's
+  evidence/LLM fail.
+- **Caching:** static-first prompts + OpenAI `prompt_cache_key`; exact-match
+  LLM response cache (Redis short TTL + Postgres `ANALYSIS_REUSE_DAYS`,
+  evidence-fingerprint keyed); embedding cache; pgvector HNSW + tenant-scoped
+  `content_embeddings`; tightly gated semantic cache (off by default).
+  Cache hit rates at `GET /api/v1/admin/metrics`.
+- **Long-running stability:** bounded DB pool with recycle/timeouts, one pooled
+  HTTP client + LLM concurrency semaphore, shared Apify client closed on
+  shutdown, bounded ingestion fan-out, Redis maxmemory (volatile-lru), Docker
+  log rotation + restart policies + healthchecks, daily housekeeping cron.
+- **Dynamic plans + Stripe:** admin plan CRUD/archive/seed with feature/quota
+  catalogue validation, Checkout + Customer Portal + signed idempotent
+  webhooks, trials/grace, server-side entitlement + quota enforcement.
+  Set `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, success/cancel/portal URLs
+  and per-plan Stripe Price IDs; without them billing returns honest 503.
+- **Admin:** taxonomy CRUD/tree, typed leader corpus (review/tier/rotate/
+  assign/analyze/sync), brand registry/programmes/fit, integrations status,
+  audit log, API/feature catalogue.
+- **Brands/Google/Apify:** Google Custom Search/YouTube/Places activate from
+  `GOOGLE_*` env (honest 503 when unset). `APIFY_ENABLED=false` or missing
+  token degrades to official/metadata-only with labelled coverage; Instagram
+  is never scraped directly.
+- **All social apps:** `GET /api/v1/platforms/social` registry over a shared
+  normalized account/content model. Instagram ingestion is implemented;
+  TikTok/YouTube/Facebook/X/LinkedIn/Pinterest/Threads/Snapchat are registered
+  adapters with honest capability flags and 503 until implemented — no
+  fabricated platform data.
+
+Deploy: set env from `.env.example`, run `alembic upgrade head` (migration
+0007, additive), seed plans via `POST /api/v1/admin/plans/seed-defaults`, set
+Stripe Price IDs on plans, then `docker compose up -d --build` once.
+
+## v3 completion round (2026-12-13)
+
+144-feature catalogue re-audit: **118 Fully / 25 Partial / 0 Missing / 1 Blocked**
+(F033, client decision) — see `docs/FEATURE-STATUS-144.md`. Full suite
+**445 passed / 0 failed / 5 skipped**; OpenAPI 465 paths / 507 operations.
+Additive completion routers under `/api/v1/{engine,reports,audience,media,
+leaders,brands,platforms}-completion` (+ admin leaders), migration **0008**
+(`completion_records`, `admin_completion_records`), completion crons
+(monthly leader rotation, scheduled reports, monthly DNA snapshots, spike
+proposals, audience sweep). Multi-platform official adapters (YouTube,
+TikTok, X, Facebook, Threads, LinkedIn, Pinterest) are env-gated real code
+paths — set tokens in `.env` (see `.env.example` v3 block); Snapchat adapter
+needs product confirmation. Deploy delta vs v2: `alembic upgrade head`
+(0008) or `docker compose up -d --build` (migrate service), set new env vars
+only for platforms/add-ons you enable.
+
+## v4 completion round (2026-12-13)
+
+Remaining 25 Partial addressed: **137 Fully / 6 Partial / 0 Missing /
+1 Blocked (F033)** — see `docs/FEATURE-STATUS-144.md`. Full suite
+**528 passed / 0 failed / 5 skipped**; OpenAPI 516 paths / 559 operations.
+Daily 3 now consumes the top-10 pool, predicted ranges, Why-grounding gate
+and per-platform scoping (`POST /api/v1/daily3/generate?platform=tiktok`);
+placeholder seeding removed; briefs immutable at app + DB level (migration
+**0009** trigger + `daily_sets.platform`). New routers: `/api/v1/media-v4`,
+`/api/v1/marketplace`, `/api/v1/v4-data` (+ admin), `/api/v1/workers-completion`
+(+ admin). New crons: fingerprint refresh, own/external comment collection,
+profile-analysis queue, embeddings backfill, trend recalibration, cohort
+priors. Remaining 6 Partial are logic-complete awaiting client/data input
+(F045 retention source, F048 Snapchat confirmation/scopes, F083 seed
+content, F085 outcome volume, F119 cohort size, F121 200-pair corpus).
+Deploy delta vs v3: `docker compose up -d --build` once (migration 0009
+auto), set only the new optional v4 env vars you enable (`.env.example`).

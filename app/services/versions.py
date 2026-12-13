@@ -10,6 +10,12 @@ from app.schemas.audit import ContentPiece
 from app.schemas.engine import StoryPackage
 from app.services.engine_policy import CHIPS, fingerprint
 
+# F099: three shared model regenerations per idea lineage (manual edits are
+# unlimited; the separate daily budget is config-driven). This must not be
+# derived from daily_regeneration_limit: with the default of 50 that silently
+# raised the lineage cap to 10, contradicting history()/planner, which use 3.
+LINEAGE_REGENERATION_LIMIT = 3
+
 
 class VersionService:
     def __init__(self, db, user_id):
@@ -75,7 +81,9 @@ class VersionService:
             "idea_id": idea_id,
             "current_version": state.current_version,
             "locks": state.locks,
-            "remaining_regenerations": max(0, 3 - state.regenerations),
+            "remaining_regenerations": max(
+                0, LINEAGE_REGENERATION_LIMIT - state.regenerations
+            ),
             "daily_budget": await self.daily_budget(),
             "versions": [
                 {
@@ -437,13 +445,10 @@ class VersionService:
                 if instruction
                 else body.voice_transcript.strip()
             )
-        from app.core.config import get_settings
-
-        lineage_limit = max(3, get_settings().daily_regeneration_limit // 5)
-        if state.regenerations >= lineage_limit and reservation is None:
+        if state.regenerations >= LINEAGE_REGENERATION_LIMIT and reservation is None:
             raise AppError(
                 "REGENERATION_LIMIT",
-                f"{lineage_limit} model regenerations for this lineage have been used",
+                "Three model regenerations for this lineage have been used",
                 429,
             )
         from app.services.steering_intent import steering_clarification
@@ -463,10 +468,11 @@ class VersionService:
         await validate_current_pattern_guards(self.db, self.user_id, pattern_guards)
         if reservation is None:
             counts_daily = bool(state.metadata_json.get("daily_date") or state.source == "unknown")
-            if counts_daily and (await self.daily_budget())["remaining"] <= 0:
+            budget = await self.daily_budget() if counts_daily else None
+            if budget is not None and budget["remaining"] <= 0:
                 raise AppError(
                     "DAILY_REGENERATION_LIMIT",
-                    "Five combined iterations for this platform/day have been used",
+                    f"{budget['limit']} combined iterations for this platform/day have been used",
                     429,
                 )
             state.regenerations += 1
@@ -629,9 +635,8 @@ class VersionService:
                 },
             )
         )
-        from app.core.config import get_settings
-
-        lineage_limit = max(3, get_settings().daily_regeneration_limit // 5)
-        output["remaining_regenerations"] = max(0, lineage_limit - state.regenerations)
+        output["remaining_regenerations"] = max(
+            0, LINEAGE_REGENERATION_LIMIT - state.regenerations
+        )
         reservation.data = {**reservation.data, "result": output}
         return output
