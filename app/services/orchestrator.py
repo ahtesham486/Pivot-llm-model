@@ -789,6 +789,11 @@ class EngineOrchestrator:
             cards = list(existing_cards)
             exclude = [c.get("content") for c in cards if isinstance(c.get("content"), dict)]
             weekly_execution = _plain_json((brief.data or {}).get("weekly_strategy"))
+            # The persisted brief is recursively frozen.  Candidate prompt
+            # preparation must receive a detached mutable snapshot, just like
+            # the normal three-lane path below; otherwise deepcopy() can hit
+            # FrozenBriefDict and raise BRIEF_IMMUTABLE with brief_id=null.
+            brief_ref = SimpleNamespace(id=brief.id, data=_plain_json(brief.data))
             for lane in missing:
                 lane_evidence = evidence.get(lane) or []
                 if not lane_evidence:
@@ -802,7 +807,7 @@ class EngineOrchestrator:
                     )
                     continue
                 pool, _rejected = await generator.candidates(
-                    lane, objective, lane_evidence, exclude, brief, platform=platform
+                    lane, objective, lane_evidence, exclude, brief_ref, platform=platform
                 )
                 if not pool:
                     blocked.append({"lane": lane, "reason": "freshness_or_format_exhausted"})

@@ -937,16 +937,17 @@ class GenerationService:
         testing showed the trend lane's committed row vanishing. One
         session writing the cache rows avoids that entirely.
         """
-        if not candidates:
+        brief_id = getattr(brief, "id", None)
+        if not candidates or not brief_id:
             return  # never cache an empty pool: it would poison same-day retries
-        event_key = f"candidates:{brief.id}:{lane}"
+        event_key = f"candidates:{brief_id}:{lane}"
         try:
             self.db.add(
                 EngineEvent(
                     user_id=self.user_id,
                     event_key=event_key,
                     kind="candidate_pool",
-                    subject_id=brief.id,
+                    subject_id=brief_id,
                     data={"candidates": candidates, "rejected": rejected, "shown_indices": []},
                 )
             )
@@ -966,6 +967,15 @@ class GenerationService:
         from app.services.identity import effective_profile, generation_policy
         from app.services.privacy import assert_sources_live
 
+        # F091: a persisted IntelligenceBrief is recursively wrapped in
+        # FrozenBriefDict/FrozenBriefList after it is loaded.  Never pass that
+        # ORM JSON into prompt preparation: deepcopy(compact_evidence_payload)
+        # would call the read-only container's mutator and raise
+        # BRIEF_IMMUTABLE (with no row id).  Every caller, including the
+        # same-day top-up/retry path, therefore gets one detached snapshot.
+        brief_id = getattr(brief, "id", None)
+        brief_data = _plain_json(getattr(brief, "data", None) or {}) or {}
+
         # F090/F049: placeholders and other platforms' evidence never
         # enter a candidate pool.
         evidence = [
@@ -977,7 +987,7 @@ class GenerationService:
             self.blocked_evidence_reasons[lane] = f"no_{lane}_evidence"
             return [], [{"index": None, "reason": "no_real_evidence_placeholder_excluded"}]
         await assert_sources_live(self.db, self.user_id, evidence)
-        event_key = f"candidates:{brief.id}:{lane}"
+        event_key = f"candidates:{brief_id}:{lane}"
         prior = await self.db.scalar(
             select(EngineEvent).where(
                 EngineEvent.user_id == self.user_id, EngineEvent.event_key == event_key
@@ -1020,7 +1030,7 @@ class GenerationService:
             result = await self.llm.generate(
                 "engine_candidates",
                 {
-                    "learning_context": brief.data.get("learning_context")
+                    "learning_context": brief_data.get("learning_context")
                     or (
                         await self.learning_prompt_context()
                         if platform == "instagram"
@@ -1038,7 +1048,7 @@ class GenerationService:
                     # fresh candidates tomorrow (and must not exact-cache-hit
                     # yesterday's pool). Exclusions are trimmed to title/hook
                     # so prompt size does not grow with 30 days of full ideas.
-                    "brief_day": (brief.data or {}).get("day"),
+                    "brief_day": brief_data.get("day"),
                     "exclusions": _trim_exclusions(exclude),
                     "profile": (
                         await effective_profile(self.db, self.user_id)
@@ -1107,7 +1117,7 @@ class GenerationService:
                 if fit["reframe_required"]:
                     rejected.append({"index": index, "reason": "no_suitable_format"})
                     continue
-                prior_weight = (brief.data.get("learning_context") or {}).get("prior_weight", 0)
+                prior_weight = (brief_data.get("learning_context") or {}).get("prior_weight", 0)
                 pattern_sources = {
                     item["id"]: item for item in evidence if item.get("pattern_guard")
                 }
